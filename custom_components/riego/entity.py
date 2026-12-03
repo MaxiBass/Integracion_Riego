@@ -29,16 +29,21 @@ def info_zona(zid: str, nombre: str, id_sistema: str | None = None) -> DeviceInf
     Desde HA 2026.9 el enlace al dispositivo padre se declara con
     `via_device_id` (el id de registro, una cadena) y no con la tupla
     `via_device`, que deja de funcionar en 2027.8.
+
+    Todo se pasa al construir: desde HA 2026.12 `DeviceInfo` es una dataclass
+    y escribirle claves como a un diccionario (`info["..."] = ...`) deja de
+    funcionar en 2027.12 (DECISIONES §7.31). Pasarlo por nombre vale igual
+    para el `TypedDict` de las versiones anteriores.
     """
-    info = DeviceInfo(
-        identifiers={(DOMAIN, f"zona_{zid}")},
-        name=f"Zona {nombre}",
-        manufacturer="Riego",
-        model="Zona de riego",
-    )
+    campos: dict[str, Any] = {
+        "identifiers": {(DOMAIN, f"zona_{zid}")},
+        "name": f"Zona {nombre}",
+        "manufacturer": "Riego",
+        "model": "Zona de riego",
+    }
     if id_sistema:
-        info["via_device_id"] = id_sistema
-    return info
+        campos["via_device_id"] = id_sistema
+    return DeviceInfo(**campos)
 
 
 class EntidadSistema(CoordinatorEntity[RiegoCoordinator]):

@@ -1404,6 +1404,68 @@ def test_arranque() -> None:
               "y sus entidades")
 
 
+def test_device_info() -> None:
+    """DeviceInfo es una dataclass desde HA 2026.12: nada de tratarla como dict."""
+    import ast
+    from unittest.mock import patch
+
+    from homeassistant.helpers import device_registry as dr
+
+    from custom_components.riego.entity import info_sistema, info_zona
+
+    print("\nDeviceInfo (dataclass desde HA 2026.12, DECISIONES §7.31)")
+
+    def leer(info, campo):
+        # Atributo en la dataclass; clave en el TypedDict de HA < 2026.12.
+        return info.get(campo) if isinstance(info, dict) else getattr(info, campo)
+
+    aviso = "_report_deprecated_mapping_use"
+    avisos: list[str] = []
+    parche = (patch.object(dr, aviso, side_effect=avisos.append)
+              if hasattr(dr, aviso) else patch.object(dr, "DeviceInfo", dr.DeviceInfo))
+    with parche:
+        sistema = info_sistema()
+        con_padre = info_zona("frutales", "Frutales", "abc123")
+        sin_padre = info_zona("frutales", "Frutales", None)
+    comprobar(avisos == [], f"crear los DeviceInfo no usa el acceso de diccionario obsoleto: {avisos}")
+    comprobar(leer(con_padre, "via_device_id") == "abc123", "la zona cuelga del sistema con via_device_id")
+    comprobar(leer(con_padre, "identifiers") == {("riego", "zona_frutales")}
+              and leer(con_padre, "name") == "Zona Frutales", "identificadores y nombre de la zona")
+    comprobar(leer(sin_padre, "via_device_id") in (None, getattr(dr, "Undefined", None)),
+              "sin id de sistema, la zona no declara padre")
+    comprobar(leer(sistema, "identifiers") == {("riego", "sistema")}, "identificadores del sistema")
+
+    # Y que nadie lo reintroduzca: ningún módulo escribe ni lee por clave, ni
+    # desempaqueta, una variable que venga de DeviceInfo / info_zona / info_sistema.
+    sospechosos: list[str] = []
+    for fichero in sorted((RAIZ / "custom_components" / "riego").glob("*.py")):
+        arbol = ast.parse(fichero.read_text())
+        nombres: set[str] = set()
+        for nodo in ast.walk(arbol):
+            if (isinstance(nodo, ast.Assign) and isinstance(nodo.value, ast.Call)
+                    and getattr(nodo.value.func, "id", getattr(nodo.value.func, "attr", ""))
+                    in ("DeviceInfo", "info_zona", "info_sistema")):
+                nombres |= {o.id for o in nodo.targets if isinstance(o, ast.Name)}
+
+        def es_info(n) -> bool:
+            return ((isinstance(n, ast.Name) and n.id in nombres)
+                    or (isinstance(n, ast.Attribute) and n.attr in ("device_info", "_attr_device_info")))
+
+        for nodo in ast.walk(arbol):
+            if isinstance(nodo, ast.Subscript) and es_info(nodo.value):
+                sospechosos.append(f"{fichero.name}:{nodo.lineno} [...]")
+            elif (isinstance(nodo, ast.Call) and isinstance(nodo.func, ast.Attribute)
+                  and nodo.func.attr in ("keys", "items", "values", "get", "update", "pop", "setdefault")
+                  and es_info(nodo.func.value)):
+                sospechosos.append(f"{fichero.name}:{nodo.lineno} .{nodo.func.attr}()")
+            elif isinstance(nodo, ast.keyword) and nodo.arg is None and es_info(nodo.value):
+                sospechosos.append(f"{fichero.name}:{nodo.value.lineno} **")
+            elif (isinstance(nodo, ast.Dict)
+                  and any(k is None and es_info(v) for k, v in zip(nodo.keys, nodo.values))):
+                sospechosos.append(f"{fichero.name}:{nodo.lineno} {{**}}")
+    comprobar(sospechosos == [], f"ningún módulo trata un DeviceInfo como diccionario: {sospechosos}")
+
+
 if __name__ == "__main__":
     test_et0()
     test_irradiancia_desde_lux()
@@ -1414,6 +1476,7 @@ if __name__ == "__main__":
         test_coordinador()
         test_entidades_retiradas()
         test_arranque()
+        test_device_info()
     except ImportError as err:
         print(f"\n  (saltadas las pruebas que necesitan Home Assistant: {err})")
 

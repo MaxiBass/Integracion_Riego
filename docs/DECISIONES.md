@@ -1616,3 +1616,31 @@ conviene empezar por una fracción: 10–15 mm en Frutales, 5 mm en Aptenia y
 8–10 mm en Cipreses. La lluvia efectiva sigue capada a 20 mm por ciclo
 (`lluvia_cap`), así que una reserva mayor que eso no se llenaría nunca de una
 vez.
+
+
+### 7.31 `DeviceInfo` pasa a ser una dataclass (v0.8.1)
+
+**Fecha:** 03/12/2026. Tras actualizar a Home Assistant 2026.12 (Python 3.14),
+el registro avisaba en cada arranque de que la integración «sets
+`DeviceInfo['via_device_id']`», en `entity.py`. Desde esa versión `DeviceInfo`
+ya no es un `TypedDict` sino una dataclass, y todo el acceso de diccionario
+(`info["clave"]`, `"clave" in info`, `.get()`, `.keys()`, `.items()`,
+`.update()`, `**info`, compararla con un `dict`) queda como capa de
+compatibilidad que se retira en **2027.12**.
+
+Se revisó toda la integración y solo había un punto: `info_zona` creaba el
+`DeviceInfo` y después le añadía `via_device_id` por clave (§7.9). Ahora
+reúne los campos en un diccionario corriente y construye el `DeviceInfo` de
+una vez, con `via_device_id` solo si hay id de sistema. Pasar los campos por
+nombre al constructor vale igual para la dataclass y para el `TypedDict` de
+las versiones anteriores, así que `hacs.json` sigue pidiendo 2026.9.0. El
+resto ya estaba bien: `info_sistema` construye de una vez, `__init__.py` llama
+a `async_get_or_create` con argumentos sueltos y lo que lee con
+`.identifiers` son entradas del registro, no `DeviceInfo`.
+
+Prueba nueva (`test_device_info`): crea los `DeviceInfo` vigilando el aviso
+de HA (`_report_deprecated_mapping_use`), comprueba los campos y recorre con
+`ast` los módulos de la integración para que nadie vuelva a leer, escribir o
+desempaquetar un `DeviceInfo` como diccionario. Con el código anterior falla
+en las dos cosas. Las pruebas pasan ahora con HA 2026.12.0, que es lo que
+instala el venv.

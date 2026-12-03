@@ -138,7 +138,7 @@ porque no había forma de verificarlo antes. Ahora sí la hay:
 
 ```bash
 python3 -m venv /tmp/hav
-/tmp/hav/bin/pip install homeassistant==2026.11.0 paho-mqtt pillow
+/tmp/hav/bin/pip install homeassistant==2026.12.0 paho-mqtt pillow
 /tmp/hav/bin/python tests/test_riego.py
 node tests/test_estrategia.mjs
 ```
