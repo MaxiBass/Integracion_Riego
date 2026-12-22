@@ -164,6 +164,9 @@ VENTANA_PLANIFICACION = timedelta(hours=8)
 # se considera el de ese amanecer. Menos de 24 h para no confundirlo con el
 # del día anterior.
 VENTANA_CICLO_CUMPLIDO = timedelta(hours=18)
+# Con hora fija, un ciclo perdido se recupera si faltan menos horas que estas
+# para el amanecer: de noche sí, a pleno sol no.
+VENTANA_RECUPERAR_HORA_FIJA = timedelta(hours=12)
 # Una bajada del contador de lluvia por debajo del 90 % de la lectura anterior
 # se toma como puesta a cero (cambio de año, reinicio de la estación); una
 # bajada menor, como ruido de lectura. Es el mismo criterio que aplica Home
@@ -218,6 +221,7 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._cancelar_ciclo = None
         self._cancelar_planificador = None
         self._desuscriptores: list[Any] = []
+        self._avisado_sin_probabilidad = False  # una vez por arranque
         self._ciclo_en_curso = False
         # Tarea del ciclo en marcha y, dentro de ella, la del riego de la zona
         # que se está enviando, que no se interrumpe (§7.29).
@@ -804,15 +808,16 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cap = float(self._opt(CONF_LLUVIA_CAP, DEFECTO_LLUVIA_CAP))
         return 0.0 if bruto < minima else round(min(bruto, cap), 2)
 
-    async def _lluvia_prevista(self) -> dict[str, float]:
+    async def _lluvia_prevista(self) -> dict[str, Any]:
         """Lluvia prevista en el horizonte configurado.
 
         Devuelve los milímetros sumados (`mm`), las horas con probabilidad de
         lluvia igual o superior al umbral (`horas_probables`) y la probabilidad
         más alta (`probabilidad_max`). Con previsión diaria, cada día probable
-        cuenta como 24 h.
+        cuenta como 24 h. `sin_probabilidad`: hay previsión, pero su fuente no
+        da ese dato (Open-Meteo, por ejemplo).
         """
-        vacia = {"mm": 0.0, "horas_probables": 0, "probabilidad_max": 0}
+        vacia = {"mm": 0.0, "horas_probables": 0, "probabilidad_max": 0, "sin_probabilidad": False}
         entidad = self.opciones.get(CONF_WEATHER)
         if not entidad:
             return vacia
@@ -851,10 +856,12 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         tramos = horas if horario else max(1, round(horas / 24))
         umbral = float(self._opt(CONF_PROBABILIDAD_PREVISTA, DEFECTO_PROBABILIDAD_PREVISTA))
         total, probables, maxima = 0.0, 0, 0.0
+        sin_probabilidad = True
         for tramo in prevision[:tramos]:
             if (mm := _flotante(tramo.get("precipitation"))) is not None:
                 total += mm
             if (prob := _flotante(tramo.get("precipitation_probability"))) is not None:
+                sin_probabilidad = False
                 maxima = max(maxima, prob)
                 if prob >= umbral:
                     probables += 1 if horario else 24
@@ -862,6 +869,7 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "mm": round(total, 2),
             "horas_probables": probables,
             "probabilidad_max": round(maxima),
+            "sin_probabilidad": sin_probabilidad,
         }
 
     # ── Caudal aprendido por zona ─────────────────────────────────────
@@ -928,7 +936,8 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _acotar_deficit(self, zid: str, valor: float) -> float:
         """Entre -reserva (suelo lleno tras la lluvia) y el déficit máximo."""
         maximo = float(self._opt(CONF_DEFICIT_MAXIMO, DEFECTO_DEFICIT_MAXIMO))
-        return round(min(max(valor, -self.reserva(zid)), maximo), 2)
+        # «+ 0.0»: un cero negativo se enseñaba como «-0.0».
+        return round(min(max(valor, -self.reserva(zid)), maximo), 2) + 0.0
 
     def volumen_objetivo(self, zid: str, deficit: float | None = None) -> int:
         """Litros a enviar a la zona, 0 si no toca regar."""
@@ -963,17 +972,6 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     def _hora_inicio(self, amanecer: datetime) -> datetime:
         modo = self._opt(CONF_MODO_INICIO, MODO_FIN_AMANECER)
         desfase = timedelta(seconds=int(self._opt(CONF_DESFASE_ZONAS, DEFECTO_DESFASE_ZONAS)))
-
-        if modo == MODO_HORA_FIJA:
-            crudo = self._opt(CONF_HORA_FIJA, DEFECTO_HORA_FIJA)
-            partes = dt_util.parse_time(crudo) or time(3, 0)
-            local = dt_util.as_local(amanecer)
-            inicio = local.replace(
-                hour=partes.hour, minute=partes.minute, second=partes.second, microsecond=0
-            )
-            if inicio > local:
-                inicio -= timedelta(days=1)
-            return dt_util.as_utc(inicio)
 
         if modo == MODO_OFFSET_AMANECER:
             minutos = int(self._opt(CONF_OFFSET_AMANECER, DEFECTO_OFFSET_AMANECER))
@@ -1010,6 +1008,25 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             inicio = max(inicio, dt_util.as_utc(limite))
         return inicio
 
+    def _inicio_hora_fija(self, ahora: datetime, amanecer: datetime) -> datetime:
+        """El próximo inicio a hora fija, por reloj y no por amaneceres (§7.35).
+
+        Si el de hoy se perdió porque Home Assistant estaba parado, se hace
+        ahora solo si aún es de noche o falta poco para ella.
+        """
+        hora = dt_util.parse_time(self._opt(CONF_HORA_FIJA, DEFECTO_HORA_FIJA)) or time(3, 0)
+        local = dt_util.as_local(ahora)
+        ultimo = local.replace(
+            hour=hora.hour, minute=hora.minute, second=hora.second, microsecond=0
+        )
+        if ultimo > local:
+            ultimo -= timedelta(days=1)  # la última vez que tocaba
+        hecho = dt_util.parse_datetime(self._estado.get("ultimo_ciclo_programado") or "")
+        cumplido = hecho is not None and hecho >= dt_util.as_utc(ultimo)
+        if not cumplido and amanecer - ahora <= VENTANA_RECUPERAR_HORA_FIJA:
+            return ahora + timedelta(minutes=1)
+        return dt_util.as_utc(ultimo + timedelta(days=1))
+
     @callback
     def _planificar(self) -> None:
         """Programa el planificador y, si procede, el ciclo de esta noche."""
@@ -1037,7 +1054,12 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 ya_ejecutado = ultimo > amanecer - VENTANA_CICLO_CUMPLIDO
 
         self._proximo = None
-        if not ya_ejecutado:
+        if self._opt(CONF_MODO_INICIO, MODO_FIN_AMANECER) == MODO_HORA_FIJA:
+            self._proximo = self._inicio_hora_fija(ahora, amanecer)
+            self._cancelar_ciclo = async_track_point_in_utc_time(
+                self.hass, self._disparar_ciclo, self._proximo
+            )
+        elif not ya_ejecutado:
             inicio = self._hora_inicio(amanecer)
             if inicio <= ahora < amanecer:
                 # HA arrancó dentro de la ventana y el ciclo no llegó a
@@ -1205,7 +1227,18 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _motivo_para_no_regar(
         self, resumen: dict[str, Any], programado: bool
     ) -> str | None:
-        """Salto a petición, helada o lluvia prevista. El déficit se conserva."""
+        """Salto a petición, helada o lluvia prevista. El déficit se conserva.
+
+        Si ninguna zona llega a su umbral no hay riego que parar: ni el salto
+        ni el aplazamiento (que dura un día como mucho) se gastan (§7.35).
+        """
+        toca = any(self.volumen_objetivo(z[Z_ID]) > 0 for z in self.zonas)
+        if not toca:
+            await self._prevision_al_resumen(resumen)  # para el registro
+            self._estado["aplazado_lluvia"] = False
+            await self._guardar()
+            return None
+
         # Riego saltado a petición. Solo cuenta el ciclo programado: uno lanzado
         # a mano es una orden explícita de regar y deja el salto pendiente.
         if programado and self._estado.get("saltar_proximo"):
@@ -1230,10 +1263,7 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Aplazamiento por lluvia prevista, como máximo un día. Aplaza tanto la
         # cantidad prevista como la probabilidad sostenida: con AEMET la
         # cantidad casi nunca llega al umbral aunque luego llueva.
-        prevista = await self._lluvia_prevista()
-        resumen["lluvia_prevista"] = prevista["mm"]
-        resumen["horas_lluvia_probable"] = prevista["horas_probables"]
-        resumen["probabilidad_lluvia_max"] = prevista["probabilidad_max"]
+        prevista = await self._prevision_al_resumen(resumen)
         umbral_prevista = float(self._opt(CONF_LLUVIA_PREVISTA, DEFECTO_LLUVIA_PREVISTA))
         umbral_prob = float(self._opt(CONF_PROBABILIDAD_PREVISTA, DEFECTO_PROBABILIDAD_PREVISTA))
         horas_min = int(self._opt(CONF_HORAS_PROBABLES, DEFECTO_HORAS_PROBABLES))
@@ -1259,6 +1289,22 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._estado["aplazado_lluvia"] = False
         await self._guardar()
         return None
+
+    async def _prevision_al_resumen(self, resumen: dict[str, Any]) -> dict[str, Any]:
+        prevista = await self._lluvia_prevista()
+        resumen["lluvia_prevista"] = prevista["mm"]
+        resumen["horas_lluvia_probable"] = prevista["horas_probables"]
+        resumen["probabilidad_lluvia_max"] = prevista["probabilidad_max"]
+        horas_min = int(self._opt(CONF_HORAS_PROBABLES, DEFECTO_HORAS_PROBABLES))
+        if prevista["sin_probabilidad"] and horas_min > 0 and not self._avisado_sin_probabilidad:
+            self._avisado_sin_probabilidad = True
+            _LOGGER.warning(
+                "La previsión %s no da probabilidad de lluvia: el riego solo se aplaza "
+                "por los milímetros previstos (%g mm o más)",
+                self.opciones.get(CONF_WEATHER),
+                float(self._opt(CONF_LLUVIA_PREVISTA, DEFECTO_LLUVIA_PREVISTA)),
+            )
+        return prevista
 
     def _temperatura_c(self) -> float | None:
         return self._leer_con_unidad(

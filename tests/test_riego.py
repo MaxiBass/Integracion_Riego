@@ -324,6 +324,25 @@ def test_config_flow() -> None:
         o._zona_editada = "frutales"
         serializable(await o.async_step_editar_zona(None), "opciones editar zona")
 
+        # Al repintar tras un error, los Kc siguen como se teclearon (§7.35)
+        def campo_kc(r):
+            return next(k.default() for k in r["data_schema"].schema if str(k) == "kc")
+
+        texto = "0.42, 0.42, 0.52, 0.63, 0.74, 0.76, 0.76, 0.76, 0.71, 0.63, 0.5, 0.42"
+        mala = {"nombre": "Prueba", "topic": "", "kc": texto}
+        o._zona_editada = None
+        r = await o.async_step_editar_zona(dict(mala))
+        comprobar(r["errors"] == {"topic": "topic_requerido"} and campo_kc(r) == texto,
+                  f"tras un error, los Kc vuelven intactos ({campo_kc(r)[:20]}…)")
+        alta = type(f)()
+        alta.hass, alta.flow_id, alta.handler, alta.context = o.hass, "a", "riego", {}
+        alta._datos = {"zonas": []}
+        buena = {**mala, "topic": "z2m/Prueba/set"}
+        await alta.async_step_zona(dict(buena))
+        r = await alta.async_step_zona(dict(buena))
+        comprobar(r.get("errors") == {"nombre": "zona_duplicada"} and len(alta._datos["zonas"]) == 1,
+                  "el alta no admite dos zonas con el mismo nombre")
+
         # Vaciar un sensor opcional en Configurar lo quita. Home Assistant no
         # manda la clave de un campo opcional vacío, y hasta v0.6.0 se
         # conservaba el sensor anterior: era imposible quitar el viento, la
@@ -1034,6 +1053,35 @@ def _coordinador() -> None:
     comprobar(r["resultado"] == "completado" and c._estado["saltar_proximo"],
               "un ciclo lanzado a mano riega y deja el salto pendiente para el programado")
 
+    # 6d bis. En un día en que nadie llega al umbral no se gasta nada (§7.35)
+    c, hass = con_prevision(horaria(75, mm=1.0))
+    c._estado["et0_acumulada"] = 0.5
+    asyncio.run(c.set_saltar_proximo(True))
+    r = programado(c)
+    comprobar(r["resultado"] == "completado" and not publicados and c._estado["saltar_proximo"],
+              "si no tocaba regar, «Saltar el próximo riego» sigue pendiente")
+    comprobar(not c._estado["aplazado_lluvia"] and r.get("lluvia_prevista") == 6.0,
+              "ni se gasta el aplazamiento, y la previsión queda en el resumen")
+    c._estado["et0_acumulada"] = 3.10
+    comprobar(programado(c)["resultado"] == "saltado", "se salta cuando de verdad tocaba")
+    c._estado["et0_acumulada"] = 0.1
+    comprobar(programado(c)["resultado"] == "aplazado_lluvia", "y al siguiente aún puede aplazar por lluvia")
+    c, hass = construir()
+    c._estado["et0_acumulada"] = 0.5
+    hass.states.set("sensor.temp", -3.0)
+    r = programado(c)
+    comprobar(r["resultado"] == "completado" and not ultimo_aviso(hass), "sin riego que posponer no se avisa de helada")
+
+    # Una fuente sin probabilidad se dice una vez, no en cada ciclo
+    solo_mm = {"weather.aemet": {"forecast": [{"precipitation": 0.0}] * 48}}
+    c, hass = con_prevision(solo_mm)
+    with patch.object(mod._LOGGER, "warning") as aviso_log:
+        ciclo(c); ciclo(c)
+    dichos = [x for x in aviso_log.call_args_list if "no da probabilidad" in x.args[0]]
+    comprobar(len(dichos) == 1, f"previsión sin probabilidad: un aviso en el registro ({len(dichos)})")
+
+    comprobar(str(c._acotar_deficit("frutales", -0.001)) == "0.0", "el déficit no sale como -0.0")
+
     # 6e. Ajustes tocados con los antiguos number (hasta v0.4): pasan a la
     # configuración al arrancar, para que quitar los controles no cambie en
     # silencio la dosis. Lo que no se tocó se queda como estaba.
@@ -1084,6 +1132,35 @@ def _coordinador() -> None:
         c._planificar()
     comprobar(c._proximo is not None and c._proximo > amanecer,
               "tras regar, el próximo ciclo estimado ya es el del amanecer siguiente")
+
+    # 8a. Hora fija: una vez al día, por reloj (§7.35)
+    def proximo_fijo(hora, ahora, hecho=None):
+        c, hass = construir(modo_inicio="hora_fija", hora_fija_valor=hora)
+        c._estado["ultimo_ciclo_programado"] = hecho.isoformat() if hecho else None
+        salida = amanecer if ahora < amanecer else amanecer + timedelta(days=1)
+        with patch.object(mod, "get_astral_event_next", return_value=salida), \
+             patch.object(mod, "async_track_point_in_utc_time") as track, \
+             patch.object(mod.dt_util, "utcnow", return_value=ahora):
+            c._planificar()
+        comprobar(track.call_args_list[0].args[2] == c._proximo, f"(hora fija {hora}: programado)")
+        return c._proximo
+
+    def utc(dia, h, m=0):
+        return datetime(2026, 9, dia, h, m, tzinfo=timezone.utc)
+
+    def fija(dia, h, m=0):  # hora local → UTC
+        return mod.dt_util.as_utc(datetime(2026, 9, dia, h, m, tzinfo=mod.dt_util.get_default_time_zone()))
+
+    hecho = fija(14, 10, 30)
+    comprobar(proximo_fijo("10:30:00", hecho + timedelta(minutes=1), hecho) == fija(15, 10, 30),
+              "hora fija tras el amanecer: al acabar, el siguiente es mañana, no dentro de un minuto")
+    comprobar(proximo_fijo("20:00:00", fija(14, 15), fija(13, 20)) == fija(14, 20),
+              "hora fija muy anterior al amanecer: a su hora, no 8 h antes del amanecer")
+    ahora = fija(14, 2)
+    comprobar(proximo_fijo("20:00:00", ahora, fija(12, 20)) == ahora + timedelta(minutes=1),
+              "si se perdió por estar parado y aún es de noche, se recupera")
+    ahora = fija(14, 13)
+    comprobar(proximo_fijo("10:30:00", ahora, fija(13, 10, 30)) == fija(15, 10, 30), "a pleno sol, no")
 
     # 8b. Un ciclo lanzado a mano NO marca el amanecer como cumplido
     c, hass = construir()

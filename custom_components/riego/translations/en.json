@@ -46,8 +46,8 @@
           "temp_helada": "Temperature below which irrigation is skipped"
         },
         "data_description": {
-          "lluvia_prevista_umbral": "Millimetres summed over the horizon. Some providers spread forecast rain at 0.1 mm/h, so this alone rarely defers.",
-          "lluvia_probabilidad_umbral": "A forecast hour counts as likely rain when its probability reaches this value.",
+          "lluvia_prevista_umbral": "Millimetres summed over the horizon. If the provider gives no probability (Open-Meteo), this is the only rule that defers. Others, such as AEMET, spread rain at 0.1 mm/h and rarely reach it.",
+          "lluvia_probabilidad_umbral": "A forecast hour counts as likely rain when its probability reaches this value. It does nothing if the provider gives no probability (Open-Meteo does not; AEMET does).",
           "lluvia_horas_probables": "Defers if the horizon holds at least this many hours of likely rain. 0 disables this rule. With a daily forecast, each likely day counts as 24 h.",
           "lluvia_cap": "Maximum rain deducted in one cycle, so that a downpour does not zero the deficit for several days.",
           "lluvia_minima": "Rain below this value is not deducted from the deficit: it does not reach the root zone."
@@ -173,8 +173,8 @@
           "temp_helada": "Temperature below which irrigation is skipped"
         },
         "data_description": {
-          "lluvia_prevista_umbral": "Millimetres summed over the horizon. Some providers spread forecast rain at 0.1 mm/h, so this alone rarely defers.",
-          "lluvia_probabilidad_umbral": "A forecast hour counts as likely rain when its probability reaches this value.",
+          "lluvia_prevista_umbral": "Millimetres summed over the horizon. If the provider gives no probability (Open-Meteo), this is the only rule that defers. Others, such as AEMET, spread rain at 0.1 mm/h and rarely reach it.",
+          "lluvia_probabilidad_umbral": "A forecast hour counts as likely rain when its probability reaches this value. It does nothing if the provider gives no probability (Open-Meteo does not; AEMET does).",
           "lluvia_horas_probables": "Defers if the horizon holds at least this many hours of likely rain. 0 disables this rule. With a daily forecast, each likely day counts as 24 h.",
           "lluvia_cap": "Maximum rain deducted in one cycle, so that a downpour does not zero the deficit for several days.",
           "lluvia_minima": "Rain below this value is not deducted from the deficit: it does not reach the root zone."

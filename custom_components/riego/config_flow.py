@@ -258,6 +258,8 @@ def esquema_ciclo(valores: dict[str, Any], alta: bool = False) -> vol.Schema:
 
 def esquema_zona(valores: dict[str, Any]) -> vol.Schema:
     kc = valores.get(Z_KC) or DEFECTO_KC
+    if not isinstance(kc, str):  # al repintar tras un error ya es el texto tecleado
+        kc = ", ".join(str(v) for v in kc)
     return vol.Schema(
         {
             vol.Required(Z_NOMBRE, default=valores.get(Z_NOMBRE, "")): selector.TextSelector(),
@@ -274,7 +276,7 @@ def esquema_zona(valores: dict[str, Any]) -> vol.Schema:
             vol.Required(Z_RESERVA, default=valores.get(Z_RESERVA, DEFECTO_RESERVA)): _numero(
                 0, 50, 0.5, "mm"
             ),
-            vol.Required(Z_KC, default=", ".join(str(v) for v in kc)): selector.TextSelector(),
+            vol.Required(Z_KC, default=kc): selector.TextSelector(),
             vol.Required(Z_TOPIC, default=valores.get(Z_TOPIC, "")): selector.TextSelector(),
             vol.Required(
                 Z_CAUDAL_DEFECTO, default=valores.get(Z_CAUDAL_DEFECTO, DEFECTO_CAUDAL)
@@ -359,6 +361,8 @@ class RiegoConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_zona(self, user_input=None) -> ConfigFlowResult:
         if user_input is not None:
             zona, errores = _normalizar_zona(user_input)
+            if not errores and any(z[Z_ID] == zona[Z_ID] for z in self._datos[CONF_ZONAS]):
+                errores = {Z_NOMBRE: "zona_duplicada"}
             if errores:
                 return self.async_show_form(
                     step_id="zona", data_schema=esquema_zona(user_input), errors=errores

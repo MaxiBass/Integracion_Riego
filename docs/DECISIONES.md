@@ -1760,3 +1760,28 @@ Ahora hay un solo guardado pendiente cada vez. Vence a los 5 min y escribe los
 datos de ese momento, así que un corte pierde como mucho 5 min. El guardado en
 el acto anula el pendiente, y el primer cambio posterior pide otro; por eso una
 parada limpia no pierde nada.
+
+### 7.35 Los demás defectos de la auditoría (v0.11.0, 22/12/2026)
+
+- **Aplazar y saltar solo cuentan si tocaba regar.** Se decidían sin mirar si
+  alguna zona llegaba a su umbral. El aplazamiento dura un día como mucho: si
+  se gastaba en un día sin riego, al siguiente se regaba aunque fuera a llover.
+  Con «Saltar el próximo riego» (§7.24), el interruptor se apagaba sin haber
+  saltado nada. Ahora ese ciclo hace el balance, consulta la previsión para el
+  registro y termina como «completado» sin litros. Tampoco avisa de helada.
+- **Previsión sin probabilidad.** Open-Meteo no la da, así que de los dos
+  criterios de §7.23 solo queda el de los milímetros, y la ayuda decía que ese
+  casi nunca aplazaba. Se corrigen los textos y se apunta en el registro una
+  vez por arranque.
+- **Hora fija, por reloj.** Se calculaba respecto al amanecer: con una hora
+  posterior, el ciclo se repetía cada minuto hasta el día siguiente, y con una
+  muy anterior regaba 8 h antes del amanecer. Ahora toca una vez al día a esa
+  hora. Si Home Assistant estaba parado, se recupera al volver solo si faltan
+  menos de 12 h para el amanecer.
+- **Formulario de zona.** Tras un error, los 12 Kc volvían troceados letra a
+  letra y había que teclearlos otra vez. El alta ya no admite dos zonas con el
+  mismo nombre, que compartían déficit.
+- **Nubosidad nocturna.** El 0,20 fijo se describía como cielo despejado y es
+  más bien cubierto. Cuesta 1 mm de más en 30 días de diciembre (un 2,6 %). Se
+  corrige el comentario, no la cuenta.
+- El déficit ya no sale como «-0.0».

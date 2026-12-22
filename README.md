@@ -26,8 +26,9 @@ Historial de decisiones, hallazgos de la revisión y plan de migración:
 - **Hora de inicio calculada hacia atrás desde el amanecer**, estimando la
   duración con el caudal que aprende de cada zona.
 - **Protecciones**: helada y lluvia prevista (aplazamiento de un día, por
-  milímetros previstos o por horas con probabilidad alta); en los dos casos el
-  déficit se conserva.
+  milímetros previstos o por horas con probabilidad alta, si la fuente la da:
+  Open-Meteo no); en los dos casos el déficit se conserva. Ni el aplazamiento
+  ni «Saltar el próximo riego» se gastan en un día en que no tocaba regar.
 - **Comprobación de lo regado**: al terminar cada riego compara lo pedido con
   lo que la válvula dice haber dado y devuelve al déficit lo que no llegó. El
   estado de la válvula no bloquea el riego: si falta agua, la propia válvula

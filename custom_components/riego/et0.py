@@ -163,9 +163,10 @@ def calcular(
     rso = (0.75 + 2e-5 * altitud_m) * ra
 
     # Factor de nubosidad. De noche no hay medida de Rs utilizable: FAO-56
-    # sugiere arrastrar el valor del último periodo diurno; se usa 0,20, que
-    # es el valor típico de cielo despejado nocturno y el que empleaba el
-    # paquete YAML original.
+    # sugiere arrastrar el valor del último periodo diurno; se usa 0,20, el del
+    # paquete YAML original. Equivale a un cielo bastante cubierto (despejado
+    # sería cerca de 1): de noche la ET₀ sale algo alta, 1 mm de más en 30
+    # días de diciembre (§7.35). Se deja así a sabiendas.
     if radiacion_wm2 > UMBRAL_DIURNO and rso > 0.01:
         rs_rso = min(rs_mj / rso, 1.0)
         f_cd = max(1.35 * rs_rso - 0.35, 0.05)

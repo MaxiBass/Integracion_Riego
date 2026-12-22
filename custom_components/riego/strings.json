@@ -48,8 +48,8 @@
         "data_description": {
           "lluvia_minima": "Por debajo de este valor la lluvia no se descuenta del déficit: no llega a la zona radicular.",
           "lluvia_cap": "Tope de lluvia descontable en un ciclo, para que un chaparrón no ponga el déficit a cero varios días.",
-          "lluvia_prevista_umbral": "Milímetros sumados en el horizonte. AEMET suele repartir la lluvia a 0,1 mm/h, así que este criterio casi nunca aplaza por sí solo.",
-          "lluvia_probabilidad_umbral": "Una hora de la previsión cuenta como lluvia probable si su probabilidad llega a este valor.",
+          "lluvia_prevista_umbral": "Milímetros sumados en el horizonte. Si la fuente no da probabilidad (Open-Meteo), es el único criterio que aplaza. AEMET, en cambio, reparte la lluvia a 0,1 mm/h y con ella casi nunca se llega.",
+          "lluvia_probabilidad_umbral": "Una hora de la previsión cuenta como lluvia probable si su probabilidad llega a este valor. No hace nada si la fuente no da probabilidad (Open-Meteo no la da; AEMET sí).",
           "lluvia_horas_probables": "Aplaza si en el horizonte hay al menos estas horas de lluvia probable. 0 desactiva este criterio. Con previsión diaria, cada día probable cuenta como 24 h."
         }
       },
@@ -175,8 +175,8 @@
         "data_description": {
           "lluvia_minima": "Por debajo de este valor la lluvia no se descuenta del déficit: no llega a la zona radicular.",
           "lluvia_cap": "Tope de lluvia descontable en un ciclo, para que un chaparrón no ponga el déficit a cero varios días.",
-          "lluvia_prevista_umbral": "Milímetros sumados en el horizonte. AEMET suele repartir la lluvia a 0,1 mm/h, así que este criterio casi nunca aplaza por sí solo.",
-          "lluvia_probabilidad_umbral": "Una hora de la previsión cuenta como lluvia probable si su probabilidad llega a este valor.",
+          "lluvia_prevista_umbral": "Milímetros sumados en el horizonte. Si la fuente no da probabilidad (Open-Meteo), es el único criterio que aplaza. AEMET, en cambio, reparte la lluvia a 0,1 mm/h y con ella casi nunca se llega.",
+          "lluvia_probabilidad_umbral": "Una hora de la previsión cuenta como lluvia probable si su probabilidad llega a este valor. No hace nada si la fuente no da probabilidad (Open-Meteo no la da; AEMET sí).",
           "lluvia_horas_probables": "Aplaza si en el horizonte hay al menos estas horas de lluvia probable. 0 desactiva este criterio. Con previsión diaria, cada día probable cuenta como 24 h."
         }
       },
