@@ -32,6 +32,10 @@ Historial de decisiones, hallazgos de la revisión y plan de migración:
   lo que la válvula dice haber dado y devuelve al déficit lo que no llegó. El
   estado de la válvula no bloquea el riego: si falta agua, la propia válvula
   se cierra sola.
+- **Cierre de seguridad**: si la válvula ya ha dado su dosis y sigue pasando
+  agua, o su contador se queda parado, la integración le manda cerrar, avisa y
+  lo repite hasta que el agua para. Como la comprobación anterior, necesita los
+  sensores de caudal y de volumen de la zona.
 - **Un solo sitio para cada cosa**: los ajustes (superficie, umbral, techo,
   coeficiente, Kc, previsión) se cambian en **Configurar**, y el panel solo
   los muestra. Los interruptores de uso diario (simulación, zona habilitada,
@@ -92,9 +96,9 @@ están en los atributos del sensor de déficit (`superficie_m2`, `umbral_mm`,
 | `riego.saltar_dia` | El próximo ciclo programado solo acumula, sin regar (enciende «Saltar el próximo riego»). |
 | `riego.reiniciar_temporada` | Pone a cero los litros de temporada. |
 
-Además, cada hito del ciclo dispara el evento `riego_evento`, por si
-prefieres construir tus propios avisos en lugar de usar la entidad de
-notificación.
+Además, cada hito del ciclo y cada orden de cierre de seguridad disparan el
+evento `riego_evento`, por si prefieres construir tus propios avisos en lugar
+de usar la entidad de notificación.
 
 ## Pruebas
 

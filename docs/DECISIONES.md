@@ -172,6 +172,9 @@ HA espere sería *menos* robusto, no más.
 El desfase entre zonas es configurable (por defecto 60 s) y no pretende
 secuenciar: solo escalona la apertura.
 
+Desde v0.9.0 la integración sigue sin esperar a la válvula, pero sí mira que
+cierre, y si no lo hace se lo manda (§7.32).
+
 ### 4.3 Coeficiente de ajuste por zona — decidido: 1,0
 
 Arreglar §2.1 hace que la ET₀ suba ~40 %, y con ella los litros. Frutales en
@@ -314,6 +317,9 @@ que publican en el mismo topic. No se borran, pero no hay que tocarlas.
   comprueba un riego cuyo paso de agua coincida entero con Home Assistant
   parado (se da por regado, como antes), ni las dosis manuales de
   `riego.regar_zona`, que no tocan el déficit.
+- El cierre de seguridad (§7.32) solo funciona en las zonas con sensor de
+  caudal y de volumen, y depende de que la válvula obedezca: si el motor está
+  atascado, lo único que puede hacer es avisar.
 - La cobertura de `tests/test_riego.py` es de comportamiento, no exhaustiva:
   cubre ET₀, los dos flujos de configuración y las ramas del ciclo, pero no
   las entidades ni la estrategia de panel.
@@ -1412,6 +1418,7 @@ Con eso:
 |:--|:--|
 | La válvula marca fuga o falta de agua, o vuelve a normal | «Notificaciones Riego Telegram 1» |
 | Un riego no llega entero | La integración (su entidad de notificación) |
+| La válvula no cierra al llegar a la dosis (desde v0.9.0) | La integración, que además le manda cerrar (§7.32) |
 | Pasa agua con la válvula parada, o el caudal se sale de 150–450 L/h | «Vigilancia de caudal anómalo» |
 | Pasa agua demasiado tiempo, o el volumen supera el techo | «Notificaciones Riego Telegram 1» |
 
@@ -1644,3 +1651,76 @@ de HA (`_report_deprecated_mapping_use`), comprueba los campos y recorre con
 desempaquetar un `DeviceInfo` como diccionario. Con el código anterior falla
 en las dos cosas. Las pruebas pasan ahora con HA 2026.12.0, que es lo que
 instala el venv.
+
+### 7.32 Cierre de seguridad: si la válvula no cierra, se le manda cerrar (v0.9.0)
+
+Salió en la auditoría del 22/12/2026. La integración manda la dosis y confía
+en que la válvula cierre sola (§4.2). Si no lo hacía (motor atascado, contador
+parado, programa perdido), nadie cerraba el agua: la comprobación de §7.28
+mira que no *falte*, y las dos automatizaciones de Telegram avisan de que
+sobra, pero ninguna la corta. Maxi pidió arreglarlo ese mismo día.
+
+**Qué hace.** Cada orden de riego que envía la integración, sea del ciclo o de
+`riego.regar_zona`, queda apuntada, y cada minuto se mira si la válvula ya ha
+cerrado:
+
+| Lo que se ve | Lo que hace |
+|:--|:--|
+| Dosis dada y sin agua | Se acabó: deja de vigilarla, sin decir nada. Es lo normal |
+| Dosis dada y sigue pasando agua 5 min | Le manda cerrar |
+| Ha pasado 1,5 veces la duración estimada, pasa agua y el contador lleva 10 min quieto | Le manda cerrar: el contador no sirve para saber si ha llegado a la dosis |
+| Tarda mucho, pero el contador avanza | Nada: riega despacio, y acabará |
+| Sin agua a media dosis | Espera 35 min, porque puede volver; la válvula se cierra sola a los 30 (§7.28) |
+| El caudal está `unavailable` o `unknown` | No decide nada hasta que vuelva |
+
+La orden de cerrar es `{"state": "OFF"}` en el mismo topic de la zona. Si sigue
+pasando agua la repite a los 5 min, a los 10, a los 15… y luego cada media
+hora, hasta que pare. Avisa la primera vez, la segunda (que ya pide cerrar la
+llave de paso) y cuando deja de pasar agua; las demás van en silencio. Cada
+orden dispara `riego_evento` con tipo `valvula_no_cierra`.
+
+Las órdenes pendientes se guardan en el almacén: tras un reinicio se siguen
+vigilando, con las cuentas de tiempo a cero. En simulación no se envía nada,
+así que no hay nada que vigilar.
+
+**Con qué se decide.** Los márgenes salen de los 13 riegos que hubo entre el
+21/11 y el 17/12:
+
+- El agua para 1,5 s después de llegar a la dosis, en los 13. Con 5 min de
+  margen no hay riego normal que se acerque.
+- Regando, el contador suma un litro cada ~12 s, y nunca tardó más de 26 s.
+- **El caudal va de 100 en 100 L/h, redondeando hacia abajo.** Un hilo de agua
+  sale como 0, así que «caudal 0» no basta para darla por cerrada: si el
+  contador se ha movido en los dos últimos minutos, también pasa agua.
+- Al enviar la orden, el contador tiene aún el total del riego anterior, que
+  puede ser mayor que la dosis nueva. Por eso no cuenta hasta que se mueve.
+
+**Lo que se descartó:**
+
+- *Cortar por tiempo a secas.* Cortaría un riego lento (poca presión) que está
+  dando su dosis bien. Por eso el tiempo solo manda si el contador está quieto.
+- *Sumar el caudal como segundo contador.* Por el redondeo se queda en el 72 %
+  de lo que cuenta la válvula, y de un riego a otro va del 68 al 87 %.
+- *Mirar el interruptor.* Puede seguir en `on` horas después de cerrar (§7.22).
+
+**Si el contador se para**, la comprobación de §7.28 da la dosis por entregada.
+Ha pasado agua de sobra; hacer caso a un contador roto sería devolver al
+déficit lo que falta y regar otra vez lo mismo al día siguiente.
+
+**Lo que no hace:**
+
+- No toca una válvula abierta a mano. Hay una excepción: si se abre a mano en
+  la media hora siguiente a un riego que se quedó a medias, la toma por ese
+  mismo riego.
+- Si se pierde el último mensaje de caudal, Home Assistant cree que sigue
+  pasando agua con la válvula cerrada, y no hay forma de saberlo desde fuera.
+  Manda cerrar igual, que no hace daño, y el aviso dice que el contador no se
+  mueve y que el caudal puede haberse quedado congelado.
+- **No está comprobado que una válvula averiada obedezca** la orden. Los 13
+  riegos reales, pasados por el código nuevo, no dan ni una orden de cerrar ni
+  un aviso; las averías solo se han probado simuladas.
+
+Pruebas nuevas en `tests/test_riego.py` (bloque 21), que pasan el tiempo minuto
+a minuto con una válvula simulada: riego normal, no cierra, no obedece, MQTT
+caído, contador parado, caudal congelado, riego lento, hilo de agua, sensores
+sin lectura, corte de agua, apertura a mano y reinicio.

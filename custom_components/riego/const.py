@@ -150,6 +150,26 @@ MAX_PRORROGAS_COMPROBACION: Final = 4
 TOLERANCIA_ENTREGA_PCT: Final = 0.05
 TOLERANCIA_ENTREGA_L: Final = 5.0
 
+# ── Cierre de seguridad (§7.32 en DECISIONES.md) ──────────────────────
+# Cada cuánto se mira si las válvulas con una orden en marcha han cerrado.
+INTERVALO_CIERRE_SEGUNDOS: Final = 60
+# La válvula corta el agua un par de segundos después de llegar a la dosis. Si
+# pasado este margen sigue corriendo, se le manda cerrar. Mientras no pare se
+# le vuelve a mandar, cada vez más espaciado (a los 5 min, a los 10, a los
+# 15…), hasta quedarse en una orden cada media hora.
+MARGEN_CIERRE_MIN: Final = 5
+MAX_ESPERA_CIERRE_MIN: Final = 30
+# Regando, el contador de la válvula avanza un litro cada ~12 s. Si pasa agua
+# y lleva este rato quieto, no sirve para saber si ha llegado a la dosis, y
+# entonces manda el tiempo: 1,5 veces lo que debía durar el riego.
+CONTADOR_PARADO_MIN: Final = 10
+# El caudal va de 100 en 100 L/h, redondeando hacia abajo: un hilo de agua sale
+# como 0, pero el contador lo suma. Si se ha movido en este rato, pasa agua.
+AGUA_SIN_CAUDAL_MIN: Final = 2
+# Sin agua en la toma, la válvula espera 30 min antes de cerrarse sola: hasta
+# entonces el riego puede seguir, y hay que seguir vigilándolo.
+ESPERA_SIN_AGUA_MIN: Final = 35
+
 # Suavizado exponencial del caudal aprendido por zona.
 EMA_ALFA: Final = 0.3
 CAUDAL_MIN_VALIDO: Final = 50.0

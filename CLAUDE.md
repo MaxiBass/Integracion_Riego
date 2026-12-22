@@ -89,6 +89,11 @@ Consecuencias para quien edite esto:
   la integración comprueba lo regado y devuelve al déficit lo que no llegó
   (§7.28). No reintroducir bloqueos ni avisos de estado de la válvula: esos
   avisos ya los da «Notificaciones Riego Telegram 1».
+- **La integración también manda cerrar** (desde v0.9.0, §7.32): si una válvula
+  ya ha dado su dosis y sigue pasando agua, le envía `OFF` y avisa. Decide con
+  el caudal y el contador de litros, nunca con el interruptor. El tiempo solo
+  cuenta si el contador está quieto: no lo cambies por un corte a secas, que
+  dejaría a medias los riegos con poca presión.
 - **No te fíes de `switch.riego_*` para saber si una válvula riega**: puede
   quedarse en `on` horas después de cerrar (§7.22). Lo fiable es el caudal
   (`sensor.riego_*_flow`, que es lo que usa la integración) o

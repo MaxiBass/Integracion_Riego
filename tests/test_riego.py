@@ -562,7 +562,7 @@ def _coordinador() -> None:
         c._estado = {"et0_acumulada": 0.0, "et0_periodo_anterior": 0.0, "et0_previa": 0.0,
                      "ultima_integracion": None, "aplazado_lluvia": False,
                      "lluvia_acumulada": 0.0, "ultimo_ciclo": None, "zonas": {},
-                     "entregas": {}, "simulacion": simulacion}
+                     "entregas": {}, "cierres": {}, "simulacion": simulacion}
         # Sin temporizadores reales sobre un hass simulado; la programación de
         # las comprobaciones se prueba aparte.
         c._programar_comprobacion = MagicMock()
@@ -1131,8 +1131,9 @@ def _coordinador() -> None:
         r = asyncio.run(c.ejecutar_ciclo())
     comprobar(r["zonas"]["frutales"]["resultado"] == "error_envio"
               and casi(c.deficit("frutales"), 2.2, 0.01)
-              and "frutales" not in c._estado["entregas"],
-              "si no se puede publicar, Frutales conserva los 2.2 mm y no queda entrega pendiente")
+              and "frutales" not in c._estado["entregas"]
+              and "frutales" not in c._estado["cierres"],
+              "si no se puede publicar, Frutales conserva los 2.2 mm y no queda nada pendiente")
     comprobar([t for t, _ in publicados] == ["z2m/Aptenia/set"], "la zona siguiente se riega igual")
     comprobar(any("no se pudo enviar" in a for a in avisos_de(hass)), "se avisa del envío fallido")
 
@@ -1236,9 +1237,11 @@ def _coordinador() -> None:
     c, hass = construir()
     c.runtime("cipreses").update({"deficit": 3.0, "litros_temporada": 900.0})
     c._estado["entregas"]["cipreses"] = {"pedidos": 100.0}
+    c._estado["cierres"]["cipreses"] = {"pedidos": 100}
     comprobar(c._olvidar_zonas_borradas() and "cipreses" not in c._estado["zonas"]
-              and "cipreses" not in c._estado["entregas"],
-              "el déficit, los litros y la entrega de una zona borrada se olvidan")
+              and "cipreses" not in c._estado["entregas"]
+              and "cipreses" not in c._estado["cierres"],
+              "el déficit, los litros, la entrega y el cierre de una zona borrada se olvidan")
     comprobar(set(c._estado["zonas"]) == {"frutales", "aptenia"}, "las demás zonas siguen")
 
     # 19. Errores de servicio que ve el usuario: ServiceValidationError
@@ -1301,6 +1304,157 @@ def _coordinador() -> None:
               f"ajustar_deficit se acota a -reserva / 0: {c.deficit('frutales')} / {c.deficit('aptenia')}")
     comprobar(c.reserva("frutales") == 10.0 and c.reserva("aptenia") == 0.0,
               "la reserva se lee de la zona y vale 0 si no está configurada")
+
+    # 21. Cierre de seguridad (§7.32): si la válvula no cierra al llegar a la
+    # dosis, se le manda cerrar. Los márgenes salen de riegos reales: el agua
+    # para un par de segundos después de la dosis y el contador avanza un litro
+    # cada ~12 s.
+    def vigilar(agua, minutos, previo=0, falla_mqtt=False, ciclo=False):
+        """Manda 308 L a Frutales y pasa el tiempo minuto a minuto.
+
+        `agua(m, cortes)` da el caudal y el contador que ve Home Assistant en
+        el minuto m; `cortes` son los minutos en que se ha mandado cerrar. A
+        300 L/h (5 L por minuto) la dosis se cumple en el minuto 62.
+        """
+        c, hass = construir()
+        hass.states.set("sensor.f_volumen", previo)
+        inicio = datetime(2026, 9, 14, 4, 0, tzinfo=timezone.utc)
+        ahora = [0]
+        cortes: list[int] = []
+
+        async def publicar(_hass, topic, payload, **kw):
+            if json.loads(payload) == {"state": "OFF"} and topic == "z2m/Frutales/set":
+                cortes.append(ahora[0])
+                if falla_mqtt:
+                    raise HomeAssistantError("MQTT no responde")
+
+        async def correr():
+            if ciclo:
+                c._estado["et0_acumulada"] = 3.10
+                await c.ejecutar_ciclo()
+            else:
+                await c.regar_zona("frutales", 308)
+            for ahora[0] in range(1, minutos + 1):
+                caudal, volumen = agua(ahora[0], cortes)
+                hass.states.set("sensor.f_caudal", caudal)
+                hass.states.set("sensor.f_volumen", volumen)
+                await c._vigilar_cierres()
+
+        with patch.object(mod.mqtt, "async_publish", side_effect=publicar), \
+             patch.object(mod.dt_util, "utcnow",
+                          side_effect=lambda: inicio + timedelta(minutes=ahora[0])), \
+             patch.object(mod, "get_astral_event_next", return_value=inicio + timedelta(hours=2)):
+            asyncio.run(correr())
+        return c, hass, cortes, [a for a in avisos_de(hass) if a[0] in "🚨✅"]
+
+    def normal(m, _cortes):
+        # El primer minuto el contador tiene aún los 463 L del riego anterior.
+        return (0, 463) if m == 1 else (300, 5 * m) if m < 62 else (0, 308)
+
+    c, hass, cortes, avisos = vigilar(normal, 70, previo=463)
+    comprobar(not cortes and not avisos and not c._estado["cierres"],
+              "un riego normal acaba sin orden de cerrar, sin avisos y sin nada pendiente")
+
+    def contador_viejo(m, _cortes):
+        # Había un riego a mano en marcha: aún suma un litro antes de ponerse a 0.
+        return (300, 464) if m == 1 else normal(m, None)
+
+    _c, _hass, cortes, _avisos = vigilar(contador_viejo, 70, previo=463)
+    comprobar(not cortes, "lo que marcaba el contador antes de ponerse a 0 no cuenta como dosis dada")
+
+    def abierta(m, cortes):
+        return (0, 463) if m == 1 else (300, 5 * m) if not cortes else (0, 5 * cortes[0])
+
+    c, hass, cortes, avisos = vigilar(abierta, 80, previo=463)
+    comprobar(cortes == [67], f"si no cierra, se le manda cerrar a los 5 min de la dosis: {cortes}")
+    comprobar(len(avisos) == 2 and "335 L de los 308" in avisos[0] and "ya no pasa agua" in avisos[1],
+              f"avisa de que no ha cerrado y de que ya no pasa agua: {avisos}")
+    comprobar(not c._estado["cierres"], "al parar el agua deja de vigilarla")
+    eventos = [ll.args[1] for ll in hass.bus.async_fire.call_args_list
+               if ll.args[1].get("tipo") == "valvula_no_cierra"]
+    comprobar(eventos == [{"tipo": "valvula_no_cierra", "zona": "frutales", "pedidos": 308,
+                           "entregados": 335.0, "ordenes": 1}],
+              f"dispara riego_evento con lo que ha pasado: {eventos}")
+
+    _c, _hass, cortes, avisos = vigilar(lambda m, _: (300, 5 * m), 210)
+    comprobar([b - a for a, b in zip(cortes, cortes[1:])] == [5, 10, 15, 20, 25, 30, 30],
+              f"si no obedece, insiste cada vez más espaciado: {cortes}")
+    comprobar(len(avisos) == 2 and "Cierra la llave de paso" in avisos[1],
+              "pide cerrar la llave de paso una sola vez")
+
+    _c, _hass, cortes, avisos = vigilar(lambda m, _: (300, 5 * m), 72, falla_mqtt=True)
+    comprobar(cortes == [67, 72] and "No he podido mandarle cerrar" in avisos[0],
+              f"si MQTT falla lo dice y lo vuelve a intentar: {cortes}")
+
+    def parado(m, cortes):
+        return (0 if cortes else 300, min(5 * m, 120))
+
+    c, hass, cortes, avisos = vigilar(parado, 100, ciclo=True)
+    comprobar(cortes == [96] and "su contador no se mueve de 120 L (pedidos: 308)" in avisos[0],
+              f"con el contador parado manda el tiempo, 1,5 veces lo que debía durar: {cortes} {avisos}")
+    c._estado["entregas"]["frutales"]["caudal_visto"] = True
+    asyncio.run(c._comprobar_entrega("frutales"))
+    comprobar(casi(c.deficit("frutales"), 0.0, 0.01),
+              "y no se devuelve al déficit lo que el contador dejó de contar")
+
+    # La válvula cierra a su hora, pero se pierde su último mensaje de caudal.
+    _c, _hass, cortes, avisos = vigilar(lambda m, _: (300, min(5 * m, 308)), 80)
+    comprobar(cortes[0] == 67 and "no se mueve de 308 L" in avisos[0] and "congelado" in avisos[1],
+              f"si solo lo dice el caudal, cierra por si acaso y el aviso lo cuenta: {avisos}")
+
+    _c, _hass, cortes, _avisos = vigilar(lambda m, _: (100, 1.6 * m) if m < 193 else (0, 308), 200)
+    comprobar(not cortes, "un riego a un tercio de caudal no se corta mientras el contador avance")
+
+    def hilo(m, cortes):
+        # Cierra a medias: menos de 100 L/h sale como caudal 0.
+        return (300, 5 * m) if m < 62 else (0, 308 + (m if not cortes else cortes[0]) - 62)
+
+    _c, _hass, cortes, _avisos = vigilar(hilo, 80)
+    comprobar(cortes == [67], f"un hilo de agua que el caudal no ve también cuenta: {cortes}")
+
+    def sin_lectura(m, _cortes):
+        return (300, 5 * m) if m < 30 else ("unavailable", "unavailable") if m < 200 else (0, 308)
+
+    c, _hass, cortes, _avisos = vigilar(sin_lectura, 199)
+    comprobar(not cortes and "frutales" in c._estado["cierres"],
+              "sin lecturas no manda nada ni la da por cerrada")
+    c, _hass, cortes, _avisos = vigilar(sin_lectura, 205)
+    comprobar(not cortes and not c._estado["cierres"], "al volver las lecturas ve que cerró")
+
+    def sin_agua(m, _cortes):
+        return (300, 5 * m) if m < 30 else (0, 145)
+
+    c, _hass, _cortes, _avisos = vigilar(sin_agua, 60)
+    comprobar("frutales" in c._estado["cierres"],
+              "si falta el agua a media dosis sigue vigilando: puede volver")
+    c, _hass, _cortes, _avisos = vigilar(sin_agua, 70)
+    comprobar(not c._estado["cierres"], "hasta que la válvula se cierra sola a los 30 min")
+
+    def a_mano(m, _cortes):
+        return normal(m, None) if m < 75 else (300, 308 + 5 * (m - 75))
+
+    _c, _hass, cortes, _avisos = vigilar(a_mano, 200)
+    comprobar(not cortes, "una válvula que se abre a mano después no se toca")
+
+    c, hass = regar_frutales()
+    comprobar(c._estado["cierres"]["frutales"]["pedidos"] == 308 and "aptenia" not in c._estado["cierres"],
+              "el ciclo también apunta el cierre; una zona sin sensores de la válvula, no")
+    c, hass = construir(simulacion=True)
+    asyncio.run(c.regar_zona("frutales", 308))
+    comprobar(not c._estado["cierres"], "en simulación no hay nada que cerrar")
+
+    # Al arrancar sigue con lo que quedó pendiente, y cada minuto lo mira.
+    c, hass = construir()
+    pendiente = {"pedidos": 308, "enviada": "2026-09-14T04:00:00+00:00", "ordenes": 1,
+                 "agua_desde": "2026-09-14T04:01:00+00:00", "dosis_desde": "2026-09-14T05:02:00+00:00"}
+    c._store.async_load = AsyncMock(return_value={"cierres": {"frutales": dict(pendiente)}})
+    c._retomar_comprobaciones = c._suscribir_entregas = c._planificar = MagicMock()
+    with patch.object(mod, "async_track_time_interval") as cada:
+        asyncio.run(c.async_iniciar())
+    comprobar(c._estado["cierres"]["frutales"] == {**pendiente, "agua_desde": None, "dosis_desde": None},
+              "tras un reinicio sigue pendiente y las cuentas de tiempo empiezan de nuevo")
+    comprobar(c._al_vigilar_cierres in [ll.args[1] for ll in cada.call_args_list],
+              "la vigilancia corre con su propio temporizador")
 
 
 def test_entidades_retiradas() -> None:

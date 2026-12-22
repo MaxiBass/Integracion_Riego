@@ -30,6 +30,7 @@ from homeassistant.util.unit_conversion import (
 
 from . import et0 as et0_mod
 from .const import (
+    AGUA_SIN_CAUDAL_MIN,
     CAUDAL_MAX_VALIDO,
     CAUDAL_MIN_VALIDO,
     CONF_ALTURA_ANEMOMETRO,
@@ -63,6 +64,7 @@ from .const import (
     CONF_VIENTO_MINIMO,
     CONF_WEATHER,
     CONF_ZONAS,
+    CONTADOR_PARADO_MIN,
     DEFECTO_ALTURA_ANEMOMETRO,
     DEFECTO_CAUDAL,
     DEFECTO_DEFICIT_MAXIMO,
@@ -90,14 +92,18 @@ from .const import (
     DOMAIN,
     EMA_ALFA,
     ESPERA_COMPROBACION_SEGUNDOS,
+    ESPERA_SIN_AGUA_MIN,
     ESTADO_ACUMULANDO,
     ESTADO_DESHABILITADA,
     ESTADO_LISTA,
     ESTADO_REGANDO,
     EVENTO,
     FORECAST_HORARIO,
+    INTERVALO_CIERRE_SEGUNDOS,
     INTERVALO_ET0_SEGUNDOS,
+    MARGEN_CIERRE_MIN,
     MARGEN_COMPROBACION_MIN,
+    MAX_ESPERA_CIERRE_MIN,
     MAX_PRORROGAS_COMPROBACION,
     MODO_FIN_AMANECER,
     MODO_HORA_FIJA,
@@ -177,6 +183,12 @@ def _num(estado: State | None, defecto: float = 0.0) -> float:
         return float(estado.state)
     except (TypeError, ValueError):
         return defecto
+
+
+def _hace(marca: str | None, ahora: datetime) -> timedelta:
+    """Tiempo pasado desde una marca del almacén; cero si no la hay."""
+    momento = dt_util.parse_datetime(marca or "")
+    return ahora - momento if momento else timedelta(0)
 
 
 def _flotante(valor: Any) -> float | None:
@@ -323,6 +335,8 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "saltar_proximo": guardado.get("saltar_proximo", False),
             # Riegos enviados cuya entrega aún no se ha comprobado (§7.28)
             "entregas": guardado.get("entregas", {}),
+            # Órdenes de riego cuya válvula aún no se ha visto cerrar (§7.32)
+            "cierres": guardado.get("cierres", {}),
             "ultimo_ciclo": guardado.get("ultimo_ciclo"),
             "ultimo_ciclo_programado": guardado.get("ultimo_ciclo_programado"),
             "zonas": guardado.get("zonas", {}),
@@ -345,9 +359,20 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 timedelta(seconds=INTERVALO_ET0_SEGUNDOS),
             )
         )
+        self._desuscriptores.append(
+            async_track_time_interval(
+                self.hass,
+                self._al_vigilar_cierres,
+                timedelta(seconds=INTERVALO_CIERRE_SEGUNDOS),
+            )
+        )
         self._suscribir_caudales()
         self._suscribir_entregas()
         self._retomar_comprobaciones()
+        for cierre in self._estado["cierres"].values():
+            # Con Home Assistant parado no se ha visto si seguía pasando agua:
+            # las cuentas de tiempo empiezan de nuevo.
+            cierre["agua_desde"] = cierre["dosis_desde"] = None
         # Recoge en el acto la lluvia caída con Home Assistant parado.
         self._integrar_lluvia()
         self._planificar()
@@ -364,6 +389,7 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         for zid in borradas:
             del self._estado["zonas"][zid]
             self._estado["entregas"].pop(zid, None)
+            self._estado["cierres"].pop(zid, None)
         if borradas:
             _LOGGER.info("Se olvida el estado de las zonas borradas: %s", ", ".join(borradas))
         return bool(borradas)
@@ -1368,7 +1394,11 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # «Litros de la temporada» es total_increasing: nunca se le resta. En
         # las zonas que se comprueban se le suma aquí lo que de verdad se dio.
         temporada = float(rt.get("litros_temporada", 0.0))
-        if entrega["caudal_visto"]:
+        if entrega.get("contador_parado"):
+            # Pasó agua de sobra sin que la válvula la contara (§7.32): fiarse
+            # de su contador sería regar otra vez lo mismo mañana.
+            entregados = pedidos
+        elif entrega["caudal_visto"]:
             entregados = max(_num(self.hass.states.get(volumen or ""), 0.0), 0.0)
         elif entrega["vigilada"]:
             entregados = 0.0  # no pasó agua en ningún momento
@@ -1415,12 +1445,178 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         await self._guardar()
         await self.async_refresh()
 
+    # ── Cierre de seguridad (§7.32) ───────────────────────────────────
+    #
+    # La válvula cierra sola al llegar a la dosis. Si no lo hace (motor
+    # atascado, contador parado, programa perdido), la integración le manda
+    # cerrar, avisa y lo repite hasta que deja de pasar agua. Vigila todo lo
+    # que envía ella, sea del ciclo o de `riego.regar_zona`; una válvula
+    # abierta a mano no la toca. Solo mira el caudal y el contador de litros:
+    # el interruptor y el estado de la válvula pueden mentir (§7.22).
+
+    def _apuntar_cierre(self, zid: str, litros: int) -> None:
+        """Apunta una orden recién enviada, para ver después que cierra."""
+        caudal, volumen = self._sensores_entrega(zid)
+        if not caudal or not volumen:
+            return  # sin caudal y volumen no se sabe si ha cerrado
+        ahora = dt_util.utcnow()
+        self._estado["cierres"][zid] = {
+            "pedidos": int(litros),
+            "enviada": ahora.isoformat(),
+            # A esta hora ya debería haber acabado, aunque fuera con poco caudal
+            "limite": (ahora + self.duracion_estimada(zid, litros) * 1.5).isoformat(),
+            # Lo que marca el contador y cuándo se le vio moverse. Recién
+            # enviada la orden tiene aún el total del riego anterior.
+            "litros": _num(self.hass.states.get(volumen), 0.0),
+            "movido": None,
+            # Desde cuándo pasa agua sin parar, hasta cuándo se vio pasar, y
+            # desde cuándo pasa con la dosis ya dada
+            "agua_desde": None,
+            "agua_hasta": None,
+            "dosis_desde": None,
+            # Veces que se le ha mandado cerrar, y cuándo la última
+            "ordenes": 0,
+            "ultima_orden": None,
+        }
+
+    @callback
+    def _al_vigilar_cierres(self, _ahora: datetime) -> None:
+        if self._estado["cierres"]:
+            self._lanzar(self._vigilar_cierres(), "riego_vigilar_cierres")
+
+    async def _vigilar_cierres(self) -> None:
+        for zid in list(self._estado["cierres"]):
+            await self._vigilar_cierre(zid)
+
+    async def _vigilar_cierre(self, zid: str) -> None:
+        """Mira si la válvula ha cerrado; si no, le manda cerrar."""
+        cierre = self._estado["cierres"][zid]
+        ent_caudal, ent_volumen = self._sensores_entrega(zid)
+        caudal = self.hass.states.get(ent_caudal or "")
+        if caudal is None or caudal.state in NO_DISPONIBLE:
+            return  # no se sabe si pasa agua: se vuelve a mirar en un minuto
+
+        ahora = dt_util.utcnow()
+        litros = _num(self.hass.states.get(ent_volumen or ""), cierre["litros"])
+        if litros != cierre["litros"]:
+            cierre["litros"], cierre["movido"] = litros, ahora.isoformat()
+        contando = cierre["movido"] is not None
+        dosis_dada = contando and litros >= cierre["pedidos"]
+        avanza = contando and (
+            _hace(cierre["movido"], ahora) < timedelta(minutes=AGUA_SIN_CAUDAL_MIN)
+        )
+
+        if not avanza and _num(caudal, 0.0) <= 0:
+            cierre["agua_desde"] = cierre["dosis_desde"] = None
+            sin_agua = _hace(cierre["agua_hasta"] or cierre["enviada"], ahora)
+            if (
+                dosis_dada
+                or cierre["ordenes"]
+                or sin_agua >= timedelta(minutes=ESPERA_SIN_AGUA_MIN)
+            ):
+                await self._dar_por_cerrada(zid, dosis_dada)
+            return
+
+        marca = ahora.isoformat()
+        cierre["agua_hasta"] = marca
+        cierre["agua_desde"] = cierre["agua_desde"] or marca
+        cierre["dosis_desde"] = (cierre["dosis_desde"] or marca) if dosis_dada else None
+
+        if cierre["ordenes"]:
+            espera = min(MARGEN_CIERRE_MIN * cierre["ordenes"], MAX_ESPERA_CIERRE_MIN)
+            if _hace(cierre["ultima_orden"], ahora) >= timedelta(minutes=espera):
+                await self._mandar_cerrar(zid, dosis_dada, avanza)
+        elif dosis_dada:
+            if _hace(cierre["dosis_desde"], ahora) >= timedelta(minutes=MARGEN_CIERRE_MIN):
+                await self._mandar_cerrar(zid, dosis_dada, avanza)
+        elif _hace(cierre["limite"], ahora) > timedelta(0):
+            # Tarda de más. Si el contador avanza, es que riega despacio; si
+            # lleva un rato quieto pasando agua, ya no sirve para saberlo.
+            quieto = _hace(cierre["agua_desde"], ahora)
+            if contando:
+                quieto = min(quieto, _hace(cierre["movido"], ahora))
+            if quieto >= timedelta(minutes=CONTADOR_PARADO_MIN):
+                if entrega := self._estado["entregas"].get(zid):
+                    entrega["contador_parado"] = True
+                await self._mandar_cerrar(zid, dosis_dada, avanza)
+
+    async def _mandar_cerrar(self, zid: str, dosis_dada: bool, avanza: bool) -> None:
+        """Publica la orden de cerrar. Avisa las dos primeras veces.
+
+        Si el contador no avanza, lo único que dice que pasa agua es el caudal,
+        que podría haberse quedado con la última lectura: se cierra igual, pero
+        el aviso lo cuenta.
+        """
+        cierre = self._estado["cierres"][zid]
+        zona = self.zona(zid) or {}
+        nombre = zona.get(Z_NOMBRE, zid)
+        cierre["ordenes"] += 1
+        cierre["ultima_orden"] = dt_util.utcnow().isoformat()
+        hecho = "Le he mandado cerrar."
+        try:
+            await mqtt.async_publish(self.hass, zona[Z_TOPIC], json.dumps({"state": "OFF"}))
+        except HomeAssistantError as err:
+            _LOGGER.warning("No se pudo mandar cerrar la válvula de %s: %s", nombre, err)
+            hecho = "No he podido mandarle cerrar: cierra la llave de paso."
+        # Primero el aviso y después el disco: si justo ahora se recarga la
+        # integración, async_parar ya guarda, pero el aviso se perdería.
+        _LOGGER.warning(
+            "La válvula de %s no ha cerrado (%.0f L de %s); orden de cerrar número %s",
+            nombre,
+            cierre["litros"],
+            cierre["pedidos"],
+            cierre["ordenes"],
+        )
+        self._emitir(
+            "valvula_no_cierra",
+            {
+                "zona": zid,
+                "pedidos": cierre["pedidos"],
+                "entregados": cierre["litros"] if dosis_dada else None,
+                "ordenes": cierre["ordenes"],
+            },
+        )
+        if cierre["ordenes"] == 1:
+            detalle = (
+                f"Ha dado {cierre['litros']:.0f} L de los {cierre['pedidos']} pedidos "
+                "y sigue pasando agua."
+                if avanza
+                else "El caudal sigue marcando agua, pero su contador no se mueve de "
+                f"{cierre['litros']:.0f} L (pedidos: {cierre['pedidos']})."
+            )
+            await self._avisar(f"🚨 {nombre}: la válvula no ha cerrado. {detalle} {hecho}")
+        elif cierre["ordenes"] == 2:
+            cuenta = (
+                f" ({cierre['litros']:.0f} L)"
+                if avanza
+                else ", o su caudal se ha quedado congelado"
+            )
+            await self._avisar(
+                f"🚨 {nombre}: la válvula sigue sin cerrar{cuenta}. Cierra la llave de "
+                "paso. Seguiré mandándole cerrar."
+            )
+        await self._guardar()
+
+    async def _dar_por_cerrada(self, zid: str, dosis_dada: bool) -> None:
+        """Deja de vigilar una válvula; si hubo que mandarle cerrar, lo cuenta."""
+        cierre = self._estado["cierres"].pop(zid)
+        if cierre["ordenes"]:
+            nombre = (self.zona(zid) or {}).get(Z_NOMBRE, zid)
+            cuenta = (
+                f" Ha dado {cierre['litros']:.0f} L de los {cierre['pedidos']} pedidos."
+                if dosis_dada
+                else ""
+            )
+            await self._avisar(f"✅ {nombre}: ya no pasa agua.{cuenta}")
+        await self._guardar()
+
     async def _enviar(self, zona: dict[str, Any], litros: int) -> bool:
         """Publica la orden de riego volumétrico en el topic de la zona.
 
         La electroválvula ejecuta la dosis de forma autónoma: si Home Assistant
         se reinicia o Zigbee se cae a mitad de riego, la válvula termina y
-        cierra sola. Por eso no se espera confirmación.
+        cierra sola. Por eso no se espera confirmación, pero la orden queda
+        apuntada para mandarle cerrar si no lo hace (§7.32).
 
         Devuelve False si la zona no tiene topic; si MQTT falla, lanza
         HomeAssistantError.
@@ -1439,6 +1635,7 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             }
         )
         await mqtt.async_publish(self.hass, topic, payload)
+        self._apuntar_cierre(zona[Z_ID], litros)
         _LOGGER.info("Riego %s: %s L enviados a %s", zona.get(Z_NOMBRE), litros, topic)
         return True
 
