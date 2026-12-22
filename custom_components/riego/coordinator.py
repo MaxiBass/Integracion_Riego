@@ -99,11 +99,14 @@ from .const import (
     ESTADO_REGANDO,
     EVENTO,
     FORECAST_HORARIO,
+    HORAS_PERFIL_ET0,
     INTERVALO_CIERRE_SEGUNDOS,
     INTERVALO_ET0_SEGUNDOS,
     MARGEN_CIERRE_MIN,
     MARGEN_COMPROBACION_MIN,
     MAX_ESPERA_CIERRE_MIN,
+    MAX_ESPERAS_LECTURA,
+    MAX_HUECO_ESTIMADO_DIAS,
     MAX_PRORROGAS_COMPROBACION,
     MODO_FIN_AMANECER,
     MODO_HORA_FIJA,
@@ -166,8 +169,9 @@ VENTANA_CICLO_CUMPLIDO = timedelta(hours=18)
 # bajada menor, como ruido de lectura. Es el mismo criterio que aplica Home
 # Assistant a los sensores total_increasing.
 CAIDA_REINICIO_CONTADOR = 0.9
-# Huecos de integración de la ET₀ por encima de esto se descartan (HA parado,
-# cambio de hora): no se sabe qué tiempo hizo entre medias.
+# Huecos de integración de la ET₀ por encima de esto (estación sin datos, HA
+# parado) no se rellenan con la última lectura, sino con la media de cada hora
+# de los últimos días (§7.33). Es también lo que se espera antes de avisar.
 HUECO_MAXIMO_INTEGRACION = timedelta(hours=3)
 # Retraso del guardado del almacén en el tick de cada minuto (§7.29). Los hitos
 # del ciclo y los servicios guardan en el acto; al parar HA, el almacén escribe
@@ -225,6 +229,8 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._parado = False
         # Problemas de sensores ya avisados, para no repetir el aviso cada minuto
         self._avisados: set[str] = set()
+        # Desde cuándo la estación no da datos, visto en esta ejecución
+        self._muda_desde: datetime | None = None
         self._proximo: datetime | None = None
         # Comprobaciones de entrega programadas, por zona
         self._comprobaciones: dict[str, Any] = {}
@@ -326,6 +332,11 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "et0_periodo_anterior": guardado.get("et0_periodo_anterior", 0.0),
             "et0_previa": guardado.get("et0_previa", 0.0),
             "ultima_integracion": guardado.get("ultima_integracion"),
+            # ET₀ media de cada hora del día, para cuando falten datos (§7.33):
+            # {"13": [mm/h, horas que ha contado]}
+            "et0_perfil": guardado.get("et0_perfil", {}),
+            # Ya se ha avisado de que la estación no da datos
+            "estacion_avisada": guardado.get("estacion_avisada", False),
             "lluvia_acumulada": guardado.get("lluvia_acumulada", 0.0),
             "lluvia_total_previa": guardado.get("lluvia_total_previa"),
             "lluvia_total_entidad": guardado.get("lluvia_total_entidad"),
@@ -580,33 +591,118 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     async def _tick(self, _ahora: datetime) -> None:
         """Integra la ET₀ y la lluvia del periodo. Corre cada minuto."""
         self._integrar_lluvia()
-        self._integrar_et0()
+        hay_datos = self._integrar_et0()
         self._guardar_diferido()
+        await self._vigilar_estacion(hay_datos)
         await self.async_refresh()
 
-    def _integrar_et0(self) -> None:
-        """Suma la ET₀ instantánea al acumulado (Riemann por la izquierda)."""
-        resultado = self._et0_instantanea()
-        if resultado is None:
-            return
+    def _integrar_et0(self) -> bool:
+        """Suma la ET₀ instantánea al acumulado (Riemann por la izquierda).
 
+        Un hueco de más de HUECO_MAXIMO_INTEGRACION (la estación sin datos o
+        Home Assistant parado) se rellena con la media de cada hora de los
+        últimos días (§7.33). Devuelve False si la estación no da datos.
+        """
+        resultado = self._et0_instantanea()
         ahora = dt_util.utcnow()
-        anterior = self._estado.get("ultima_integracion")
-        if anterior:
-            hueco = ahora - dt_util.parse_datetime(anterior)
-            # Se descartan saltos absurdos (reinicios largos, cambios de hora)
-            if timedelta(0) < hueco < HUECO_MAXIMO_INTEGRACION:
-                incremento = self._estado["et0_previa"] * (hueco.total_seconds() / 3600.0)
-                self._estado["et0_acumulada"] += incremento
-            elif hueco >= HUECO_MAXIMO_INTEGRACION:
+        anterior = dt_util.parse_datetime(self._estado.get("ultima_integracion") or "")
+        hueco = ahora - anterior if anterior else timedelta(0)
+
+        if hueco >= HUECO_MAXIMO_INTEGRACION:
+            horas = hueco.total_seconds() / 3600
+            estimada = self._et0_estimada(
+                max(anterior, ahora - timedelta(days=MAX_HUECO_ESTIMADO_DIAS)), ahora
+            )
+            if estimada is not None:
+                self._estado["et0_acumulada"] += estimada
+                self._estado["ultima_integracion"] = ahora.isoformat()
+                self._estado["et0_previa"] = self._et0_media(ahora) or 0.0
+                _LOGGER.info(
+                    "%.1f h sin datos para la ET₀: se cuentan %.2f mm, la media de los "
+                    "últimos días a esas horas",
+                    horas,
+                    estimada,
+                )
+            elif resultado is not None:
                 _LOGGER.warning(
                     "Se descartan %.1f h de ET₀ sin integrar (Home Assistant parado o "
                     "sensores sin datos): el déficit de este periodo saldrá por debajo",
-                    hueco.total_seconds() / 3600,
+                    horas,
                 )
 
+        if resultado is None:
+            return False
+        if timedelta(0) < hueco < HUECO_MAXIMO_INTEGRACION:
+            horas = hueco.total_seconds() / 3600
+            self._estado["et0_acumulada"] += self._estado["et0_previa"] * horas
+            # Tras un corte, una sola lectura no pesa como si fuera todo el hueco.
+            self._aprender_et0(ahora, resultado.et0, min(horas, 0.25))
         self._estado["ultima_integracion"] = ahora.isoformat()
         self._estado["et0_previa"] = resultado.et0
+        return True
+
+    # ── Estación sin datos (§7.33) ────────────────────────────────────
+
+    def _aprender_et0(self, momento: datetime, et0: float, horas: float) -> None:
+        """Actualiza la ET₀ media de esta hora del día."""
+        perfil = self._estado["et0_perfil"]
+        clave = str(dt_util.as_local(momento).hour)
+        media, contadas = perfil.get(clave, (0.0, 0.0))
+        contadas = min(contadas + horas, HORAS_PERFIL_ET0)
+        perfil[clave] = [media + (et0 - media) * min(horas / contadas, 1.0), contadas]
+
+    def _et0_media(self, momento: datetime) -> float | None:
+        apunte = self._estado["et0_perfil"].get(str(dt_util.as_local(momento).hour))
+        return apunte[0] if apunte else None
+
+    def _et0_estimada(self, desde: datetime, hasta: datetime) -> float | None:
+        """mm entre dos momentos según la media de cada hora.
+
+        None si falta la media de alguna: recién instalada, el primer día.
+        """
+        total = 0.0
+        while desde < hasta:
+            media = self._et0_media(desde)
+            if media is None:
+                return None
+            en_punto = desde.replace(minute=0, second=0, microsecond=0) + timedelta(hours=1)
+            fin = min(en_punto, hasta)
+            total += media * (fin - desde).total_seconds() / 3600
+            desde = fin
+        return total
+
+    async def _vigilar_estacion(self, hay_datos: bool) -> None:
+        """Avisa una vez si la estación lleva horas sin dar datos, y al volver."""
+        if hay_datos:
+            self._muda_desde = None
+            if self._estado["estacion_avisada"]:
+                self._estado["estacion_avisada"] = False
+                await self._avisar("✅ La estación meteorológica vuelve a dar datos para el riego.")
+                await self._guardar()
+            return
+        ahora = dt_util.utcnow()
+        self._muda_desde = self._muda_desde or ahora
+        if (
+            self._estado["estacion_avisada"]
+            or ahora - self._muda_desde < HUECO_MAXIMO_INTEGRACION
+        ):
+            return
+        self._estado["estacion_avisada"] = True
+        if len(self._estado["et0_perfil"]) == 24:
+            detalle = (
+                "Mientras tanto calculo el riego con la media de los últimos días. "
+                "Si la lluvia sale de la misma estación, tampoco la veo."
+            )
+        else:
+            detalle = (
+                "Aún no tengo la media de otros días, así que ese tiempo no cuenta "
+                "para el riego: puede quedarse corto o no regar."
+            )
+        await self._avisar(
+            f"⚠️ La estación lleva {HUECO_MAXIMO_INTEGRACION.total_seconds() / 3600:.0f} h sin "
+            f"dar temperatura, humedad o radiación. {detalle}"
+        )
+        await self._guardar()
 
     # ── Lluvia ────────────────────────────────────────────────────────
     #
@@ -1274,6 +1370,10 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         cfg = self.zona(zid) or {}
         return cfg.get(Z_SENSOR_CAUDAL), cfg.get(Z_SENSOR_VOLUMEN)
 
+    def _leer_valvula(self, entity_id: str | None) -> float | None:
+        """Caudal o volumen de una válvula; None si ahora no se puede leer."""
+        return _flotante(getattr(self.hass.states.get(entity_id or ""), "state", None))
+
     def _registrar_entrega(
         self, zid: str, litros: int, m2: float, ultimo_riego_previo: str | None
     ) -> bool:
@@ -1298,10 +1398,15 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "ultimo_riego_previo": ultimo_riego_previo,
             # Se ha visto pasar agua desde el envío
             "caudal_visto": False,
-            # Home Assistant ha estado en marcha todo el tiempo desde el envío:
-            # solo así «no se vio caudal» significa «no pasó agua».
-            "vigilada": True,
+            # Cuándo dejó de pasar, si ha pasado
+            "parada": None,
+            # Lo que marcaba el contador al enviarlo: aún es el riego anterior
+            "volumen_previo": self._leer_valvula(volumen),
+            # El caudal se ha podido leer todo el tiempo desde el envío: solo
+            # así «no se vio caudal» significa «no pasó agua».
+            "vigilada": self._leer_valvula(caudal) is not None,
             "prorrogas": 0,
+            "esperas": 0,
         }
         self._programar_comprobacion(zid, limite)
         return True
@@ -1345,15 +1450,20 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             zid = vigilados.get(evento.data["entity_id"])
             entrega = self._estado["entregas"].get(zid) if zid else None
             nuevo = evento.data.get("new_state")
-            if entrega is None or nuevo is None or nuevo.state in ("unknown", "unavailable", ""):
+            if entrega is None:
+                return
+            if nuevo is None or nuevo.state in ("unknown", "unavailable", ""):
+                entrega["vigilada"] = False  # puede pasar agua sin que se vea
                 return
             if _num(nuevo, 0.0) > 0:
+                entrega["parada"] = None
                 if not entrega["caudal_visto"]:
                     entrega["caudal_visto"] = True
                     self._guardar_diferido()
             elif entrega["caudal_visto"] and _num(evento.data.get("old_state"), 0.0) > 0:
                 # Ha dejado de pasar agua: el volumen final y el estado de la
                 # válvula llegan en el medio minuto siguiente.
+                entrega["parada"] = dt_util.utcnow().isoformat()
                 self._programar_comprobacion(
                     zid, dt_util.utcnow() + timedelta(seconds=ESPERA_COMPROBACION_SEGUNDOS)
                 )
@@ -1371,10 +1481,24 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         entrega = self._estado["entregas"].get(zid)
         if entrega is None:
             return
-        caudal, volumen = self._sensores_entrega(zid)
+        caudal, volumen = map(self._leer_valvula, self._sensores_entrega(zid))
         if (
             not cerrar
-            and _num(self.hass.states.get(caudal or ""), 0.0) > 0
+            and (caudal is None or volumen is None)
+            and entrega.get("esperas", 0) < MAX_ESPERAS_LECTURA
+        ):
+            # No se puede leer la válvula, que no es lo mismo que no haber
+            # regado: se vuelve a mirar más tarde (§7.33).
+            entrega["esperas"] = entrega.get("esperas", 0) + 1
+            entrega["vigilada"] = False
+            await self._guardar()
+            self._programar_comprobacion(
+                zid, dt_util.utcnow() + timedelta(minutes=MARGEN_COMPROBACION_MIN)
+            )
+            return
+        if (
+            not cerrar
+            and (caudal or 0.0) > 0
             and entrega["prorrogas"] < MAX_PRORROGAS_COMPROBACION
         ):
             # Aún pasa agua: se vuelve a mirar más tarde.
@@ -1385,11 +1509,31 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             )
             return
 
+        pedidos = float(entrega["pedidos"])
+        tolerancia = max(pedidos * TOLERANCIA_ENTREGA_PCT, TOLERANCIA_ENTREGA_L)
+        if (
+            not cerrar
+            and entrega["caudal_visto"]
+            and not entrega.get("contador_parado")
+            and not caudal
+            and volumen is not None
+            and pedidos - volumen > tolerancia
+        ):
+            # Se ha cortado el agua a media dosis. Si vuelve antes de media
+            # hora, la válvula sigue donde estaba: aún no se cierra la cuenta.
+            entrega["parada"] = entrega.get("parada") or dt_util.utcnow().isoformat()
+            fin_espera = dt_util.parse_datetime(entrega["parada"]) + timedelta(
+                minutes=ESPERA_SIN_AGUA_MIN
+            )
+            if dt_util.utcnow() < fin_espera:
+                await self._guardar()
+                self._programar_comprobacion(zid, fin_espera)
+                return
+
         del self._estado["entregas"][zid]
         if cancelar := self._comprobaciones.pop(zid, None):
             cancelar()
 
-        pedidos = float(entrega["pedidos"])
         rt = self.runtime(zid)
         # «Litros de la temporada» es total_increasing: nunca se le resta. En
         # las zonas que se comprueban se le suma aquí lo que de verdad se dio.
@@ -1398,16 +1542,26 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             # Pasó agua de sobra sin que la válvula la contara (§7.32): fiarse
             # de su contador sería regar otra vez lo mismo mañana.
             entregados = pedidos
-        elif entrega["caudal_visto"]:
-            entregados = max(_num(self.hass.states.get(volumen or ""), 0.0), 0.0)
-        elif entrega["vigilada"]:
+        elif volumen is not None and (
+            entrega["caudal_visto"]
+            # El contador se ha movido: la válvula empezó aunque no se viera agua
+            or (entrega.get("volumen_previo") is not None and volumen != entrega["volumen_previo"])
+        ):
+            entregados = max(volumen, 0.0)
+        elif volumen is not None and entrega["vigilada"]:
             entregados = 0.0  # no pasó agua en ningún momento
         else:
             _LOGGER.info(
-                "Riego de %s sin comprobar: Home Assistant se reinició antes de "
-                "ver pasar el agua; se da por regado",
+                "Riego de %s sin comprobar: Home Assistant se reinició o no podía leer "
+                "la válvula; se da por regado",
                 zid,
             )
+            if volumen is None:
+                nombre = (self.zona(zid) or {}).get(Z_NOMBRE, zid)
+                await self._avisar(
+                    f"⚠️ {nombre}: no he podido leer la válvula para comprobar el riego de "
+                    f"{pedidos:.0f} L. Lo doy por hecho: mira que haya regado."
+                )
             rt["litros_temporada"] = round(temporada + pedidos, 1)
             await self._guardar()
             await self.async_refresh()
@@ -1420,7 +1574,6 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "comprobada": dt_util.utcnow().isoformat(),
         }
         falta = pedidos - entregados
-        tolerancia = max(pedidos * TOLERANCIA_ENTREGA_PCT, TOLERANCIA_ENTREGA_L)
         if falta > tolerancia:
             devuelto = falta / max(float(entrega["m2"]), 1.0)
             rt["deficit"] = self._acotar_deficit(zid, self.deficit(zid) + devuelto)

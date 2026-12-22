@@ -562,7 +562,8 @@ def _coordinador() -> None:
         c._estado = {"et0_acumulada": 0.0, "et0_periodo_anterior": 0.0, "et0_previa": 0.0,
                      "ultima_integracion": None, "aplazado_lluvia": False,
                      "lluvia_acumulada": 0.0, "ultimo_ciclo": None, "zonas": {},
-                     "entregas": {}, "cierres": {}, "simulacion": simulacion}
+                     "entregas": {}, "cierres": {}, "simulacion": simulacion,
+                     "et0_perfil": {}, "estacion_avisada": False}
         # Sin temporizadores reales sobre un hass simulado; la programación de
         # las comprobaciones se prueba aparte.
         c._programar_comprobacion = MagicMock()
@@ -682,6 +683,13 @@ def _coordinador() -> None:
     c, hass = regar_frutales()
     c._estado["entregas"]["frutales"]["caudal_visto"] = True
     hass.states.set("sensor.f_volumen", 150)
+    c._programar_comprobacion.reset_mock()
+    asyncio.run(c._comprobar_entrega("frutales"))
+    entrega = c._estado["entregas"].get("frutales")
+    comprobar(entrega is not None and casi(c.deficit("frutales"), 0.0, 0.01)
+              and c._programar_comprobacion.called and not any("ha dado" in a for a in avisos_de(hass)),
+              "si el agua se corta a media dosis, no se cierra la cuenta todavía")
+    entrega["parada"] = (mod.dt_util.utcnow() - timedelta(minutes=36)).isoformat()
     asyncio.run(c._comprobar_entrega("frutales"))
     comprobar(casi(c.deficit("frutales"), 158 / 140, 0.01)
               and c.runtime("frutales")["litros_temporada"] == 150.0,
@@ -743,6 +751,51 @@ def _coordinador() -> None:
     cuando = c._programar_comprobacion.call_args.args[1] if c._programar_comprobacion.called else None
     segundos = (cuando - mod.dt_util.utcnow()).total_seconds() if cuando else -1
     comprobar(50 < segundos <= 60, f"al volver el caudal a 0 se comprueba al cabo de un minuto ({segundos:.0f} s)")
+
+    comprobar(c._estado["entregas"]["frutales"]["parada"] is not None, "y se apunta cuándo paró el agua")
+    al_cambiar(evento(0.0, 280.0))
+    comprobar(c._estado["entregas"]["frutales"]["parada"] is None,
+              "si el agua vuelve, la espera de media hora empieza de nuevo")
+
+    # 4h bis. La válvula no se puede leer (§7.33): no es lo mismo que no regar
+    c, hass = regar_frutales()
+    c._estado["entregas"]["frutales"]["caudal_visto"] = True
+    hass.states.set("sensor.f_volumen", "unavailable")
+    c._programar_comprobacion.reset_mock()
+    asyncio.run(c._comprobar_entrega("frutales"))
+    comprobar("frutales" in c._estado["entregas"] and casi(c.deficit("frutales"), 0.0, 0.01)
+              and c._programar_comprobacion.called and not avisos_de(hass),
+              "si el volumen no se puede leer, se vuelve a mirar más tarde y no se devuelve nada")
+    hass.states.set("sensor.f_volumen", 308)
+    asyncio.run(c._comprobar_entrega("frutales"))
+    comprobar(c.runtime("frutales")["entrega"]["entregados"] == 308.0 and casi(c.deficit("frutales"), 0.0, 0.01),
+              "cuando vuelve la lectura, se cuentan los litros de verdad")
+
+    c, hass = regar_frutales()
+    c._estado["entregas"]["frutales"]["caudal_visto"] = True
+    hass.states.set("sensor.f_volumen", "unavailable")
+    for _ in range(mod.MAX_ESPERAS_LECTURA + 1):
+        asyncio.run(c._comprobar_entrega("frutales"))
+    comprobar("frutales" not in c._estado["entregas"] and casi(c.deficit("frutales"), 0.0, 0.01)
+              and c.runtime("frutales")["litros_temporada"] == 308.0
+              and sum("no he podido leer" in a for a in avisos_de(hass)) == 1,
+              "si no vuelve en medio día, se da por regado y se avisa una vez")
+
+    c, hass = regar_frutales()
+    c._estado["entregas"]["frutales"]["caudal_visto"] = True
+    hass.states.set("sensor.f_volumen", "unavailable")
+    asyncio.run(c._comprobar_entrega("frutales", cerrar=True))
+    comprobar("frutales" not in c._estado["entregas"] and casi(c.deficit("frutales"), 0.0, 0.01),
+              "si toca otra orden y sigue sin leerse, tampoco se riega dos veces")
+
+    c, hass = regar_frutales()
+    with patch.object(mod, "async_track_state_change_event") as seguir:
+        c._suscribir_entregas()
+    seguir.call_args.args[2](evento(0.0, "unavailable"))
+    hass.states.set("sensor.f_volumen", 308)
+    asyncio.run(c._comprobar_entrega("frutales"))
+    comprobar(c.runtime("frutales")["entrega"]["entregados"] == 308.0,
+              "si el caudal se perdió pero el contador se movió, manda el contador")
 
     # 4i. La comprobación programada se ejecuta
     c, hass = construir()
@@ -1457,6 +1510,91 @@ def _coordinador() -> None:
               "la vigilancia corre con su propio temporizador")
 
 
+def test_estacion_sin_datos() -> None:
+    """La estación calla: se riega con la media de los últimos días y se avisa (§7.33)."""
+    print("\nEstación sin datos")
+    import asyncio
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, MagicMock, patch
+
+    from custom_components.riego import coordinator as mod
+
+    def nuevo(perfil=None):
+        c = mod.RiegoCoordinator.__new__(mod.RiegoCoordinator)
+        c._estado = {"et0_acumulada": 0.0, "et0_previa": 0.0, "ultima_integracion": None,
+                     "et0_perfil": perfil if perfil is not None else {}, "estacion_avisada": False}
+        c._muda_desde = None
+        c._integrar_lluvia = c._guardar_diferido = MagicMock()
+        c.async_refresh, c._guardar, c._avisar = AsyncMock(), AsyncMock(), AsyncMock()
+        return c
+
+    async def pasar(c, desde, minutos, et0):
+        """Los ticks de cada minuto; `et0` da mm/h según la hora, o None sin datos."""
+        for m in range(minutos):
+            t = desde + timedelta(minutes=m)
+            valor = et0(t)
+            c._et0_instantanea = lambda v=valor: None if v is None else SimpleNamespace(et0=v)
+            with patch.object(mod.dt_util, "utcnow", return_value=t):
+                await c._tick(t)
+        return desde + timedelta(minutes=minutos)
+
+    dia = 24 * 60
+    sol = lambda t: 0.5 if 8 <= mod.dt_util.as_local(t).hour < 20 else 0.0  # 6 mm al día
+    muda = lambda _t: None
+
+    async def principal():
+        c = nuevo()
+        t = await pasar(c, datetime(2026, 7, 1, tzinfo=timezone.utc), 3 * dia, sol)
+        comprobar(casi(c._estado["et0_acumulada"], 18.0, 0.05) and len(c._estado["et0_perfil"]) == 24,
+                  f"con la estación viva suma lo de siempre ({c._estado['et0_acumulada']:.2f} mm en 3 días) "
+                  "y aprende la media de cada hora")
+        c._avisar.assert_not_awaited()
+        antes = c._estado["et0_acumulada"]
+        t = await pasar(c, t, 2 * dia, muda)
+        estimado = c._estado["et0_acumulada"] - antes
+        comprobar(11.0 < estimado <= 12.05, f"dos días muda cuentan como dos días normales ({estimado:.2f} de 12 mm)")
+        comprobar(c._avisar.await_count == 1 and "media de los últimos días" in c._avisar.await_args.args[0],
+                  "y se avisa una sola vez, diciendo cómo se calcula")
+        perfil = {k: list(v) for k, v in c._estado["et0_perfil"].items()}
+        t = await pasar(c, t, 1, sol)
+        comprobar(c._avisar.await_count == 2 and "vuelve a dar datos" in c._avisar.await_args.args[0],
+                  "al volver también se avisa")
+        comprobar(all(casi(perfil[k][0], c._estado["et0_perfil"][k][0], 0.01) for k in perfil),
+                  "lo estimado no entra en la media")
+        await pasar(c, t, 2 * 60, muda)
+        comprobar(c._avisar.await_count == 2, "un corte de dos horas no avisa")
+
+        # Home Assistant parado 10 h: el mismo relleno, sin aviso
+        c = nuevo({str(h): [0.2, 5.0] for h in range(24)})
+        inicio = datetime(2026, 7, 5, 8, 0, tzinfo=timezone.utc)
+        c._estado["ultima_integracion"] = (inicio - timedelta(hours=10)).isoformat()
+        await pasar(c, inicio, 1, sol)
+        comprobar(casi(c._estado["et0_acumulada"], 2.0, 1e-6), "diez horas con Home Assistant parado también se rellenan")
+        c._avisar.assert_not_awaited()
+
+        # Meses parado: como mucho una semana
+        c = nuevo({str(h): [0.2, 5.0] for h in range(24)})
+        c._estado["ultima_integracion"] = (inicio - timedelta(days=60)).isoformat()
+        await pasar(c, inicio, 1, sol)
+        comprobar(casi(c._estado["et0_acumulada"], 0.2 * 24 * 7, 1e-6), "un hueco de meses cuenta como mucho una semana")
+
+        # Recién instalada: sin media no se inventa nada, pero se avisa
+        c = nuevo({"8": [0.5, 1.0]})
+        t = await pasar(c, inicio, 1, sol)
+        await pasar(c, t, 5 * 60, muda)
+        comprobar(c._estado["et0_acumulada"] == 0.0 and c._avisar.await_count == 1
+                  and "puede quedarse corto" in c._avisar.await_args.args[0],
+                  "sin la media de todas las horas no se estima, y el aviso lo dice")
+
+        # Reinicio de Home Assistant con la estación aún muda: no repite el aviso
+        c._muda_desde = None
+        c._avisar.reset_mock()
+        await pasar(c, inicio + timedelta(hours=6), 4 * 60, muda)
+        c._avisar.assert_not_awaited()
+
+    asyncio.run(principal())
+
+
 def test_entidades_retiradas() -> None:
     """Las entidades retiradas se borran del registro al arrancar.
 
@@ -1628,6 +1766,7 @@ if __name__ == "__main__":
         test_traducciones()
         test_config_flow()
         test_coordinador()
+        test_estacion_sin_datos()
         test_entidades_retiradas()
         test_arranque()
         test_device_info()

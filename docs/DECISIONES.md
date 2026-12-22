@@ -1724,3 +1724,25 @@ Pruebas nuevas en `tests/test_riego.py` (bloque 21), que pasan el tiempo minuto
 a minuto con una válvula simulada: riego normal, no cierra, no obedece, MQTT
 caído, contador parado, caudal congelado, riego lento, hilo de agua, sensores
 sin lectura, corte de agua, apertura a mano y reinicio.
+
+### 7.33 No regar dos veces y no callar si falta la estación (v0.10.0)
+
+Tres fallos de la auditoría del 22/12/2026, reproducidos con válvulas simuladas:
+
+- **Válvula ilegible.** Con Zigbee2MQTT parado, el volumen contaba como 0 L y
+  al día siguiente se regaba lo mismo otra vez. Ahora, si el caudal o el
+  volumen no se pueden leer, se vuelve a mirar cada 45 min, hasta 16 veces
+  (medio día). Si no vuelven, o si antes toca otra orden, el riego se da por
+  hecho y se avisa.
+- **Corte de agua a media dosis.** Un minuto sin caudal cerraba la cuenta,
+  aunque la válvula espera media hora y sigue donde estaba. Ahora, si falta
+  agua, se espera 35 min desde que paró.
+- **Estación sin datos.** Sin temperatura, humedad o radiación, la ET₀ no
+  sumaba y no se decía nada: días sin regar. Ahora se guarda la ET₀ media de
+  cada hora del día (unos cinco días) y con ella se rellenan los huecos de 3 h
+  o más, como mucho la última semana. Vale también con Home Assistant parado.
+  Lo estimado no entra en la media. Se avisa una vez a las 3 h y otra al volver.
+
+**Lo que no hace:** sin la media de las 24 horas (el primer día tras instalar)
+no estima, y el aviso lo dice. Si la lluvia sale de la misma estación, durante
+el corte tampoco se ve. No se ha visto aún con una avería real.

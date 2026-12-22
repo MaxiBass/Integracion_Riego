@@ -145,6 +145,9 @@ ESPERA_COMPROBACION_SEGUNDOS: Final = 60
 # mirar tras otro margen, hasta este número de veces.
 MARGEN_COMPROBACION_MIN: Final = 45
 MAX_PRORROGAS_COMPROBACION: Final = 4
+# Si el caudal o el volumen no se pueden leer (Zigbee2MQTT parado), se vuelve a
+# mirar tras el mismo margen hasta este número de veces: medio día (§7.33).
+MAX_ESPERAS_LECTURA: Final = 16
 # Diferencia que se da por buena: la válvula cuenta litros enteros. Es la
 # misma tolerancia que usa el panel para marcar un riego con ✅.
 TOLERANCIA_ENTREGA_PCT: Final = 0.05
@@ -169,6 +172,12 @@ AGUA_SIN_CAUDAL_MIN: Final = 2
 # Sin agua en la toma, la válvula espera 30 min antes de cerrarse sola: hasta
 # entonces el riego puede seguir, y hay que seguir vigilándolo.
 ESPERA_SIN_AGUA_MIN: Final = 35
+
+# ── Estación sin datos (§7.33 en DECISIONES.md) ───────────────────────
+# Horas de cada hora del día que pesan en su media de ET₀: unos cinco días.
+HORAS_PERFIL_ET0: Final = 5.0
+# Un hueco más largo que esto se rellena solo con su última semana.
+MAX_HUECO_ESTIMADO_DIAS: Final = 7
 
 # Suavizado exponencial del caudal aprendido por zona.
 EMA_ALFA: Final = 0.3

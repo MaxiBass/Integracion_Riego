@@ -89,6 +89,9 @@ Consecuencias para quien edite esto:
   la integración comprueba lo regado y devuelve al déficit lo que no llegó
   (§7.28). No reintroducir bloqueos ni avisos de estado de la válvula: esos
   avisos ya los da «Notificaciones Riego Telegram 1».
+- **Sin lectura no es sin agua** (desde v0.10.0, §7.33): un volumen o un caudal
+  ilegible nunca cuenta como 0 L, y las horas sin estación se rellenan con la
+  media de los últimos días.
 - **La integración también manda cerrar** (desde v0.9.0, §7.32): si una válvula
   ya ha dado su dosis y sigue pasando agua, le envía `OFF` y avisa. Decide con
   el caudal y el contador de litros, nunca con el interruptor. El tiempo solo
