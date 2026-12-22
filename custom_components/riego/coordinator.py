@@ -229,6 +229,8 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._parado = False
         # Problemas de sensores ya avisados, para no repetir el aviso cada minuto
         self._avisados: set[str] = set()
+        # Hay un guardado aplazado que aún no se ha escrito
+        self._guardado_pedido = False
         # Desde cuándo la estación no da datos, visto en esta ejecución
         self._muda_desde: datetime | None = None
         self._proximo: datetime | None = None
@@ -438,12 +440,26 @@ class RiegoCoordinator(DataUpdateCoordinator[dict[str, Any]]):
 
     async def _guardar(self) -> None:
         """Guarda el estado en el acto. Para los hitos del ciclo y los servicios."""
+        self._guardado_pedido = False  # esta escritura anula la que esperaba
         await self._store.async_save(self._estado)
 
     @callback
     def _guardar_diferido(self) -> None:
-        """Guarda el estado al cabo de unos minutos, para lo que cambia a menudo."""
-        self._store.async_delay_save(lambda: self._estado, RETRASO_GUARDADO_SEGUNDOS)
+        """Guarda el estado al cabo de unos minutos, para lo que cambia a menudo.
+
+        Un solo guardado pendiente cada vez: `async_delay_save` aplaza el que
+        ya hubiera, y con el tick de cada minuto no llegaba a vencer (§7.34).
+        """
+        if self._guardado_pedido:
+            return
+        self._guardado_pedido = True
+        self._store.async_delay_save(self._datos_guardado, RETRASO_GUARDADO_SEGUNDOS)
+
+    @callback
+    def _datos_guardado(self) -> dict[str, Any]:
+        """Lo que se escribe, con los datos de ese momento. Lo llama el Store."""
+        self._guardado_pedido = False
+        return self._estado
 
     @callback
     def _lanzar(self, coro, nombre: str) -> None:

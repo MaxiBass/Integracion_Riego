@@ -1501,7 +1501,7 @@ guarda la zona entera tal como llega.
   la marca de caudal visto; los hitos del ciclo, los servicios y los
   interruptores guardan en el acto, y al parar HA el almacén escribe lo
   pendiente. Si HA se cae de golpe se pierden como mucho 5 min de ET₀
-  (centésimas de mm).
+  (centésimas de mm). **No era así hasta la v0.10.1** (§7.34).
 - **Riego anterior aún abierto.** Si al enviar una zona su entrega anterior
   seguía pendiente porque aún pasaba agua (un ciclo a mano, o el ciclo repetido
   tras una recarga), la nueva la sobrescribía y esos litros no llegaban nunca a
@@ -1746,3 +1746,17 @@ Tres fallos de la auditoría del 22/12/2026, reproducidos con válvulas simulada
 **Lo que no hace:** sin la media de las 24 horas (el primer día tras instalar)
 no estima, y el aviso lo dice. Si la lluvia sale de la misma estación, durante
 el corte tampoco se ve. No se ha visto aún con una avería real.
+
+### 7.34 Las cuentas del día no llegaban al disco (v0.10.1, 22/12/2026)
+
+`async_delay_save` no se acumula: cada petición aplaza la pendiente. El tick
+la repetía cada minuto con un retraso de 5, así que entre ciclo y ciclo no se
+escribía nada. Un corte de luz a las 21:00 de un día de julio perdía 6,67 mm de
+ET₀ (unos 710 L en una zona de 140 m² con Kc 0,76) y esa noche se regaba de menos. Lo de
+§7.29, que se perdían 5 minutos como mucho, no era cierto. No se veía porque
+las paradas limpias sí guardan.
+
+Ahora hay un solo guardado pendiente cada vez. Vence a los 5 min y escribe los
+datos de ese momento, así que un corte pierde como mucho 5 min. El guardado en
+el acto anula el pendiente, y el primer cambio posterior pide otro; por eso una
+parada limpia no pierde nada.

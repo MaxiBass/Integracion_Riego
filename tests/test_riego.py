@@ -1595,6 +1595,59 @@ def test_estacion_sin_datos() -> None:
     asyncio.run(principal())
 
 
+def test_guardado() -> None:
+    """Con el almacén de verdad: escribe aunque no dejen de pedírselo (§7.34)."""
+    print("\nGuardado en disco")
+    import asyncio
+    import tempfile
+    from unittest.mock import patch
+
+    from homeassistant.const import EVENT_HOMEASSISTANT_FINAL_WRITE
+    from homeassistant.core import HomeAssistant
+    from homeassistant.helpers.storage import Store
+
+    from custom_components.riego import coordinator as mod
+
+    async def principal(carpeta):
+        hass = HomeAssistant(carpeta)
+        c = mod.RiegoCoordinator.__new__(mod.RiegoCoordinator)
+        c._store, c._estado = Store(hass, 1, "riego"), {"et0_acumulada": 0.0}
+        c._guardado_pedido = False
+        fichero = Path(carpeta) / ".storage" / "riego"
+
+        def en_disco():
+            return json.loads(fichero.read_text())["data"]["et0_acumulada"] if fichero.exists() else None
+
+        async def cambiar(veces):
+            for _ in range(veces):
+                c._estado["et0_acumulada"] += 1.0
+                c._guardar_diferido()
+                await asyncio.sleep(0.05)
+
+        with patch.object(mod, "RETRASO_GUARDADO_SEGUNDOS", 0.4):
+            await cambiar(4)
+            comprobar(en_disco() is None, "no escribe en cada cambio")
+            await cambiar(12)
+            primera = en_disco()
+            comprobar(primera is not None, f"pero escribe aunque los cambios no paren (va por {primera})")
+            await cambiar(12)
+            comprobar((en_disco() or 0) > (primera or 0), "y sigue escribiendo con lo último")
+
+        # A partir de aquí el retraso es el de verdad: 5 minutos
+        c._estado["et0_acumulada"] = 100.0
+        await c._guardar()
+        comprobar(en_disco() == 100.0, "los hitos del ciclo se guardan en el acto")
+        c._estado["et0_acumulada"] = 101.0
+        c._guardar_diferido()
+        comprobar(en_disco() == 100.0, "un cambio justo después espera su turno")
+        hass.bus.async_fire(EVENT_HOMEASSISTANT_FINAL_WRITE)
+        await hass.async_block_till_done()
+        comprobar(en_disco() == 101.0, "y al parar Home Assistant se escribe también")
+
+    with tempfile.TemporaryDirectory() as carpeta:
+        asyncio.run(principal(carpeta))
+
+
 def test_entidades_retiradas() -> None:
     """Las entidades retiradas se borran del registro al arrancar.
 
@@ -1767,6 +1820,7 @@ if __name__ == "__main__":
         test_config_flow()
         test_coordinador()
         test_estacion_sin_datos()
+        test_guardado()
         test_entidades_retiradas()
         test_arranque()
         test_device_info()
